@@ -1,0 +1,24 @@
+FROM node:26-alpine3.24 AS build-stage
+
+WORKDIR /usr/src/app
+
+COPY package.json package-lock.json .
+RUN npm ci --include=dev
+
+COPY src ./src
+COPY index.html ./
+COPY vite.config.js vitest.config.js ./
+COPY postcss.config.js tailwind.config.js ./
+
+ARG VITE_SUPABASE_URL
+ARG VITE_SUPABASE_ANON_KEY
+
+ENV VITE_SUPABASE_URL=$VITE_SUPABASE_URL
+ENV VITE_SUPABASE_ANON_KEY=$VITE_SUPABASE_ANON_KEY
+
+RUN npm run build
+
+FROM nginx:1.27-alpine
+
+COPY --from=build-stage /usr/src/app/dist /usr/share/nginx/html
+
