@@ -119,7 +119,7 @@ The backend performs CPU-based model inference. Sufficient available RAM and CPU
 ### 1. Clone the Repository
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/AI-Image-Gallery.git
+git clone https://github.com/Upaks/AI-Image-Gallery.git
 cd AI-Image-Gallery
 ```
 
