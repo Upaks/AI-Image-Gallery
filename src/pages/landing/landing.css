@@ -58,6 +58,21 @@
   pointer-events: none;
 }
 
+/* Slow repeating scan used as ambient motion on the auth artwork */
+.lp-scan.lp-scan-loop {
+  animation: lp-scan 6s cubic-bezier(0.45, 0, 0.35, 1) 1s infinite;
+}
+
+/* Redirect countdown bar */
+@keyframes lp-progress {
+  from { transform: scaleX(0); }
+  to { transform: scaleX(1); }
+}
+.lp-progress {
+  transform-origin: left;
+  animation: lp-progress 2s linear forwards;
+}
+
 /* Items arriving in the sample library */
 @keyframes lp-pop {
   from { opacity: 0; transform: translateY(10px) scale(0.98); }
@@ -97,5 +112,6 @@
   .lp-reveal { opacity: 1; transform: none; transition: none; }
   .lp-scan { display: none; }
   .lp-pop { animation: none; }
+  .lp-progress { animation: none; }
   .lp-caret { animation: none; }
 }

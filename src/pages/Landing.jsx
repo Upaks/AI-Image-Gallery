@@ -1,41 +1,20 @@
-import { useEffect } from 'react'
 import { Link } from 'react-router-dom'
 import { ArrowRight } from 'lucide-react'
 import Hero from './landing/Hero'
 import HowItWorks from './landing/HowItWorks'
 import Showcase from './landing/Showcase'
 import { ARTWORKS, Artwork, getArtwork } from './landing/artworks'
-import { Label, Mark, Reveal } from './landing/ui'
+import { GrainFilter, Label, Mark, Reveal, useLandingChrome } from './landing/ui'
 import './landing/landing.css'
 
 const STRIP = ['dune-sun', 'arches', 'ridges', 'city-dusk', 'pine-light', 'orbit'].map(getArtwork)
 
 export default function Landing() {
-  // Keep the page visually independent of the app's saved light/dark theme:
-  // paint the whole viewport (including overscroll) and restore on leave.
-  useEffect(() => {
-    const html = document.documentElement
-    const prevBg = html.style.backgroundColor
-    const prevScheme = html.style.colorScheme
-    html.style.backgroundColor = '#0e0d0c'
-    html.style.colorScheme = 'dark'
-    html.classList.add('lp-smooth')
-    return () => {
-      html.style.backgroundColor = prevBg
-      html.style.colorScheme = prevScheme
-      html.classList.remove('lp-smooth')
-    }
-  }, [])
+  useLandingChrome({ smooth: true })
 
   return (
     <div className="landing min-h-screen">
-      {/* Shared film-grain filter used by every sample artwork */}
-      <svg width="0" height="0" className="absolute" aria-hidden="true" focusable="false">
-        <filter id="lp-grain" x="0" y="0" width="1" height="1">
-          <feTurbulence type="fractalNoise" baseFrequency="0.85" numOctaves="2" stitchTiles="stitch" />
-          <feColorMatrix type="saturate" values="0" />
-        </filter>
-      </svg>
+      <GrainFilter />
 
       <header className="sticky top-0 z-40 border-b border-lp-line bg-lp-bg/95">
         <nav className="mx-auto flex h-16 max-w-7xl items-center justify-between px-5 sm:px-8" aria-label="Primary">

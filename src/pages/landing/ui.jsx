@@ -63,3 +63,35 @@ export function Label({ children, className = '' }) {
     <span className={`font-mono text-[11px] uppercase tracking-[0.18em] text-lp-dim ${className}`}>{children}</span>
   )
 }
+
+/** Shared film-grain filter referenced by every sample artwork (filter="url(#lp-grain)"). */
+export function GrainFilter() {
+  return (
+    <svg width="0" height="0" className="absolute" aria-hidden="true" focusable="false">
+      <filter id="lp-grain" x="0" y="0" width="1" height="1">
+        <feTurbulence type="fractalNoise" baseFrequency="0.85" numOctaves="2" stitchTiles="stitch" />
+        <feColorMatrix type="saturate" values="0" />
+      </filter>
+    </svg>
+  )
+}
+
+/**
+ * Keeps a page visually independent of the app's saved light/dark theme:
+ * paints the whole viewport (including overscroll) dark and restores it on leave.
+ */
+export function useLandingChrome({ smooth = false } = {}) {
+  useEffect(() => {
+    const html = document.documentElement
+    const prevBg = html.style.backgroundColor
+    const prevScheme = html.style.colorScheme
+    html.style.backgroundColor = '#0e0d0c'
+    html.style.colorScheme = 'dark'
+    if (smooth) html.classList.add('lp-smooth')
+    return () => {
+      html.style.backgroundColor = prevBg
+      html.style.colorScheme = prevScheme
+      if (smooth) html.classList.remove('lp-smooth')
+    }
+  }, [smooth])
+}
