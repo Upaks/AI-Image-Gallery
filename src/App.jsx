@@ -7,6 +7,7 @@ import SignUp from './pages/SignUp'
 import Gallery from './pages/Gallery'
 import Landing from './pages/Landing'
 import './App.css'
+import './components/workspace/workspace.css'
 
 // Supabase keeps a signed-in session in localStorage (sb-<ref>-auth-token) and can also
 // receive one through the URL after an email link. If neither is present the visitor is
@@ -50,8 +51,8 @@ function App() {
   if (loading && waitForSession) {
     return (
       <ThemeProvider>
-        <div className="min-h-screen flex items-center justify-center bg-white dark:bg-gray-900">
-          <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-600 dark:border-blue-400"></div>
+        <div className="workspace min-h-screen flex items-center justify-center" role="status" aria-label="Loading">
+          <div className="animate-spin rounded-full h-10 w-10 border-2 border-wk-accent border-t-transparent"></div>
         </div>
       </ThemeProvider>
     )

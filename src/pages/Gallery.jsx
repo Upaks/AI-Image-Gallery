@@ -2,10 +2,13 @@ import { useState, useEffect, useRef } from 'react'
 import { supabase } from '../lib/supabase'
 import ImageUpload from '../components/ImageUpload'
 import ImageGrid from '../components/ImageGrid'
-import SearchBar from '../components/SearchBar'
-import UserMenu from '../components/UserMenu'
 import ImageModal from '../components/ImageModal'
-import { Image as ImageIcon, Download } from 'lucide-react'
+import AppBar from '../components/workspace/AppBar'
+import LibraryHeader from '../components/workspace/LibraryHeader'
+import DropOverlay from '../components/workspace/DropOverlay'
+import { EmptyLibrary, NoResults } from '../components/workspace/EmptyState'
+import { Toast, useWorkspaceChrome } from '../components/workspace/ui'
+import { useTheme } from '../contexts/ThemeContext'
 import { logError } from '../utils/logger'
 
 export default function Gallery({ user }) {
@@ -17,6 +20,15 @@ export default function Gallery({ user }) {
   const [page, setPage] = useState(1)
   const [hasMore, setHasMore] = useState(true)
   const [exporting, setExporting] = useState(false)
+  const [totalCount, setTotalCount] = useState(null) // all images in the archive (read-only count)
+  const [uploadOpen, setUploadOpen] = useState(false)
+  const [uploading, setUploading] = useState(false)
+  const [startFailedIds, setStartFailedIds] = useState(() => new Set())
+  const [similarTo, setSimilarTo] = useState(null) // filename of the image whose similar results are shown
+  const [notice, setNotice] = useState(null)
+  const uploaderRef = useRef(null)
+  const { isDark } = useTheme()
+  useWorkspaceChrome(isDark)
   const pollingIntervalRef = useRef(null)
   const imagesRef = useRef([])
   const limit = 20
@@ -29,6 +41,25 @@ export default function Gallery({ user }) {
   useEffect(() => {
     loadImages()
   }, [user, searchQuery, colorFilter, page])
+
+  // Total number of images in the archive. A head-only count: no rows are transferred,
+  // and it is independent of search, filters and pagination.
+  const loadTotal = async () => {
+    try {
+      const { count, error } = await supabase
+        .from('images')
+        .select('id', { count: 'exact', head: true })
+        .eq('user_id', user.id)
+      if (error) throw error
+      setTotalCount(count ?? 0)
+    } catch (error) {
+      logError('Error loading image count', error, { userId: user.id })
+    }
+  }
+
+  useEffect(() => {
+    loadTotal()
+  }, [user])
 
   // Function to update a specific image's metadata in the images state
   const updateImageMetadata = (imageId, newMetadata) => {
@@ -133,6 +164,7 @@ export default function Gallery({ user }) {
   const loadImages = async () => {
     try {
       setLoading(true)
+      setSimilarTo(null)
       
       let query = supabase
         .from('images')
@@ -226,6 +258,7 @@ export default function Gallery({ user }) {
     // Simply reload images without messing with page state
     // This ensures metadata is properly loaded with the images
     loadImages()
+    loadTotal()
   }
 
   const handleSearch = (query) => {
@@ -251,20 +284,38 @@ export default function Gallery({ user }) {
       const { data } = await response.json()
       
       if (data && data.length > 0) {
+        const source = imagesRef.current.find(img => img.id === imageId)
         setImages(data)
         setPage(1)
         setHasMore(false)
+        setSimilarTo(source?.filename || `#${imageId}`)
       }
     } catch (error) {
       logError('Error finding similar images', error, { imageId, userId: user.id })
     }
   }
 
+  // Leave the similar-images view and show the library for the current search/filters again
+  const handleBackToLibrary = () => {
+    setSimilarTo(null)
+    if (page !== 1) setPage(1) // the page change reloads
+    else loadImages()
+  }
+
+  const handleClearAll = () => {
+    const filtersActive = !!(searchQuery || colorFilter)
+    setSearchQuery('')
+    setColorFilter(null)
+    if (page !== 1) setPage(1)
+    // Nothing above changes state when only a similar view is showing, so reload explicitly
+    if (similarTo && !filtersActive && page === 1) loadImages()
+  }
+
   const handleExportResults = async () => {
     if (images.length === 0) {
-      alert('No images to export')
-          return
-        }
+      setNotice({ kind: 'error', text: 'There are no images to export.' })
+      return
+    }
 
     setExporting(true)
 
@@ -381,111 +432,160 @@ export default function Gallery({ user }) {
       window.URL.revokeObjectURL(url)
     } catch (error) {
       logError('Error exporting results', error, { userId: user.id })
-      alert(`Failed to export results: ${error.message || 'Please try again.'}`)
+      setNotice({ kind: 'error', text: `Failed to export results: ${error.message || 'Please try again.'}` })
     } finally {
       setExporting(false)
     }
   }
 
 
-  return (
-    <div className="min-h-screen bg-gray-50 dark:bg-gray-900">
-      {/* Header */}
-      <header className="bg-white dark:bg-gray-800 shadow-sm border-b border-gray-200 dark:border-gray-700">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-4">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center space-x-3">
-              <div className="w-10 h-10 bg-blue-600 dark:bg-blue-500 rounded-lg flex items-center justify-center">
-                <ImageIcon className="w-6 h-6 text-white" />
-              </div>
-              <h1 className="text-2xl font-bold text-gray-900 dark:text-white">AI Image Gallery</h1>
-            </div>
-            <UserMenu user={user} />
-          </div>
-        </div>
-      </header>
 
-      <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
-        {/* Search Bar and Export */}
-        <div className="mb-6 flex items-center gap-4">
-          <div className="flex-1">
-          <SearchBar onSearch={handleSearch} />
-          </div>
-          {images.length > 0 && (
-            <button
-              onClick={handleExportResults}
-              disabled={exporting}
-              className="flex items-center space-x-2 px-4 py-2 bg-green-600 dark:bg-green-500 text-white rounded-lg hover:bg-green-700 dark:hover:bg-green-600 transition whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed"
-              title="Export all matching search results as JSON"
-            >
-              <Download className="w-4 h-4" />
-              <span className="hidden sm:inline">
-                {exporting ? 'Exporting...' : 'Export JSON'}
-              </span>
-              <span className="sm:hidden">
-                {exporting ? '...' : 'Export'}
-              </span>
-            </button>
+  // ---- Derived view data (presentation only) ----
+  const statusOf = (img) => img.image_metadata?.[0]?.ai_processing_status
+  const processingCount = images.filter(img => statusOf(img) === 'processing').length
+  const awaitingCount = images.filter(img => statusOf(img) === 'pending').length
+
+  // Most common dominant colors among the images currently loaded
+  const colorsInView = (() => {
+    const freq = new Map()
+    images.forEach(img => (img.image_metadata?.[0]?.colors || []).forEach(c => freq.set(c, (freq.get(c) || 0) + 1)))
+    const top = [...freq.entries()].sort((a, b) => b[1] - a[1]).slice(0, 12).map(([c]) => c)
+    if (colorFilter && !top.includes(colorFilter)) top.unshift(colorFilter)
+    return top
+  })()
+
+  const filtered = !!(searchQuery || colorFilter || similarTo)
+  const libraryEmpty = !loading && images.length === 0 && !filtered && (totalCount === 0 || totalCount === null)
+  const uploadVisible = uploadOpen || uploading || libraryEmpty
+
+  const selectedIndex = selectedImage ? images.findIndex(img => img.id === selectedImage.id) : -1
+  const handleNavigate = (delta) => {
+    if (selectedIndex < 0 || images.length < 2) return
+    setSelectedImage(images[(selectedIndex + delta + images.length) % images.length])
+  }
+
+  const handleUploadClick = () => {
+    setUploadOpen(true)
+    uploaderRef.current?.openPicker()
+  }
+
+  const handleDroppedFiles = (files) => {
+    setUploadOpen(true)
+    uploaderRef.current?.addFiles(files)
+  }
+
+  return (
+    <div className="workspace min-h-screen">
+      <AppBar user={user} onUploadClick={handleUploadClick} uploading={uploading} />
+      <DropOverlay onFiles={handleDroppedFiles} />
+
+      <main className="mx-auto max-w-[1600px] px-4 pb-24 sm:px-8">
+        <LibraryHeader
+          shown={images.length}
+          total={totalCount}
+          processing={processingCount}
+          awaiting={awaitingCount}
+          searchQuery={searchQuery}
+          onSearch={handleSearch}
+          colorFilter={colorFilter}
+          onColorClick={handleColorFilter}
+          colorsInView={colorsInView}
+          similarTo={similarTo}
+          onBackToLibrary={handleBackToLibrary}
+          onClearAll={handleClearAll}
+          onExport={handleExportResults}
+          exporting={exporting}
+          canExport={images.length > 0}
+        />
+
+        {/* Upload (stays mounted so queued uploads keep running while hidden) */}
+        <div className={uploadVisible ? 'mt-8' : 'hidden'}>
+          {uploadVisible && !libraryEmpty && !uploading && (
+            <div className="mb-2 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setUploadOpen(false)}
+                className="font-mono text-[11px] uppercase tracking-wider text-wk-dim hover:text-wk-text"
+              >
+                Hide upload
+              </button>
+            </div>
+          )}
+          <ImageUpload
+            ref={uploaderRef}
+            user={user}
+            large={libraryEmpty}
+            onUploadComplete={handleImageUploaded}
+            onUploadStart={() => setUploadOpen(true)}
+            onBusyChange={setUploading}
+            onAnalysisStartFailed={(id) => setStartFailedIds(prev => new Set(prev).add(id))}
+          />
+        </div>
+
+        <div className="mt-10">
+          {loading && images.length === 0 ? (
+            <div className="grid grid-cols-2 gap-x-4 gap-y-7 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6" aria-busy="true" aria-label="Loading images">
+              {[...Array(12)].map((_, i) => (
+                <div key={i}>
+                  <div className="wk-shimmer aspect-square border border-wk-line bg-wk-raise" style={{ animationDelay: `${i * 80}ms` }} />
+                  <div className="wk-shimmer mt-2 h-2 w-2/3 bg-wk-line" />
+                </div>
+              ))}
+            </div>
+          ) : libraryEmpty ? (
+            <EmptyLibrary />
+          ) : images.length === 0 ? (
+            <NoResults searchQuery={searchQuery} colorFilter={colorFilter} onClearAll={handleClearAll} />
+          ) : (
+            <>
+              <ImageGrid
+                images={images}
+                onImageClick={setSelectedImage}
+                onColorClick={handleColorFilter}
+                onFindSimilar={handleFindSimilar}
+                selectedColor={colorFilter}
+                startFailedIds={startFailedIds}
+              />
+              {hasMore && (
+                <div className="mt-14 flex flex-col items-center gap-3 border-t border-wk-line pt-8">
+                  <p className="font-mono text-[11px] uppercase tracking-[0.16em] text-wk-dim">
+                    {totalCount != null && !filtered ? `Showing ${images.length} of ${totalCount}` : `${images.length} shown`}
+                  </p>
+                  <button
+                    onClick={handleLoadMore}
+                    disabled={loading}
+                    className="border border-wk-line px-8 py-3 font-mono text-xs uppercase tracking-[0.16em] transition hover:border-wk-accent disabled:opacity-50"
+                  >
+                    {loading ? 'Loading...' : 'Load More'}
+                  </button>
+                </div>
+              )}
+            </>
           )}
         </div>
-
-        {/* Upload Zone */}
-        <div className="mb-8">
-          <ImageUpload user={user} onUploadComplete={handleImageUploaded} />
-        </div>
-
-        {/* Gallery */}
-        {loading && images.length === 0 ? (
-          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4">
-            {[...Array(10)].map((_, i) => (
-              <div key={i} className="aspect-square bg-gray-200 dark:bg-gray-700 rounded-lg animate-pulse" />
-            ))}
-          </div>
-        ) : images.length === 0 ? (
-          <div className="text-center py-12">
-            <ImageIcon className="w-16 h-16 text-gray-400 dark:text-gray-500 mx-auto mb-4" />
-            <h3 className="text-lg font-medium text-gray-900 dark:text-gray-100 mb-2">No images found</h3>
-            <p className="text-gray-600 dark:text-gray-400">
-              {searchQuery || colorFilter
-                ? 'Try adjusting your search or filters'
-                : 'Upload your first image to get started'}
-            </p>
-          </div>
-        ) : (
-          <>
-            <ImageGrid
-              images={images}
-              onImageClick={setSelectedImage}
-              onColorClick={handleColorFilter}
-              onFindSimilar={handleFindSimilar}
-              selectedColor={colorFilter}
-            />
-            {hasMore && (
-              <div className="text-center mt-8">
-                <button
-                  onClick={handleLoadMore}
-                  disabled={loading}
-                  className="px-6 py-2 bg-blue-600 dark:bg-blue-500 text-white rounded-lg hover:bg-blue-700 dark:hover:bg-blue-600 disabled:opacity-50"
-                >
-                  {loading ? 'Loading...' : 'Load More'}
-                </button>
-              </div>
-            )}
-          </>
-        )}
       </main>
 
-      {/* Image Modal */}
+      {/* Image viewer */}
       {selectedImage && (
         <ImageModal
+          key={selectedImage.id}
           image={images.find(img => img.id === selectedImage.id) || selectedImage}
           user={user}
           onClose={() => setSelectedImage(null)}
           onFindSimilar={handleFindSimilar}
           onMetadataUpdate={updateImageMetadata}
+          onSelectImage={setSelectedImage}
+          onColorClick={(color) => {
+            handleColorFilter(color)
+            setSelectedImage(null)
+          }}
+          onNavigate={selectedIndex >= 0 ? handleNavigate : undefined}
+          position={selectedIndex >= 0 ? { index: selectedIndex, total: images.length } : undefined}
+          startFailed={startFailedIds.has(selectedImage.id)}
         />
       )}
+
+      <Toast notice={notice} onDismiss={() => setNotice(null)} />
     </div>
   )
 }
-

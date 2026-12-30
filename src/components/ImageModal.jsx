@@ -1,10 +1,29 @@
 import { useState, useEffect, useRef } from 'react'
 import { supabase } from '../lib/supabase'
-import { X, Search, Download, Edit2, Plus, Save } from 'lucide-react'
+import { X, Search, Download, Edit2, Plus, Save, ChevronLeft, ChevronRight } from 'lucide-react'
 import api from '../lib/api'
 import { logDebug, logError } from '../utils/logger'
+import { WkLabel } from './workspace/ui'
+import { analysisState, STATE_HINT } from './workspace/status'
 
-export default function ImageModal({ image, user, onClose, onFindSimilar, onMetadataUpdate }) {
+/**
+ * Image viewer ("dossier"): large image on a dark stage, everything the AI
+ * understood about it on the right. Data handling is unchanged from the previous
+ * modal; this is a presentation rework plus keyboard navigation and in-place
+ * navigation between similar images (no page reload).
+ */
+export default function ImageModal({
+  image,
+  user,
+  onClose,
+  onFindSimilar,
+  onMetadataUpdate,
+  onSelectImage,
+  onColorClick,
+  onNavigate,
+  position,
+  startFailed = false,
+}) {
   const [metadata, setMetadata] = useState(image.image_metadata?.[0])
   const [similarImages, setSimilarImages] = useState([])
   const [loadingSimilar, setLoadingSimilar] = useState(false)
@@ -13,7 +32,10 @@ export default function ImageModal({ image, user, onClose, onFindSimilar, onMeta
   const [editedTags, setEditedTags] = useState([])
   const [newTag, setNewTag] = useState('')
   const [savingTags, setSavingTags] = useState(false)
+  const [tagNotice, setTagNotice] = useState(null)
   const intervalRef = useRef(null)
+  const tagInputRef = useRef(null)
+  const rootRef = useRef(null)
 
   // Always fetch fresh metadata on mount and when image changes
   const fetchMetadata = async () => {
@@ -22,7 +44,7 @@ export default function ImageModal({ image, user, onClose, onFindSimilar, onMeta
       .select('*')
       .eq('image_id', image.id)
       .single()
-    
+
     if (data && !error) {
       setMetadata(data)
       // Immediately update parent component's state when metadata is fetched/updated
@@ -45,12 +67,12 @@ export default function ImageModal({ image, user, onClose, onFindSimilar, onMeta
 
       const fetchedMetadata = await fetchMetadata()
       const status = fetchedMetadata?.ai_processing_status || metadata?.ai_processing_status || image.image_metadata?.[0]?.ai_processing_status
-      
+
       // If processing or pending, start polling
       if (status === 'processing' || status === 'pending') {
         intervalRef.current = setInterval(async () => {
           const updatedMetadata = await fetchMetadata()
-          
+
           if (updatedMetadata) {
             // fetchMetadata already updates parent, but explicitly ensure it's synced
             // Stop polling when processing is complete
@@ -102,17 +124,17 @@ export default function ImageModal({ image, user, onClose, onFindSimilar, onMeta
         throw new Error('Failed to fetch image')
       }
       const blob = await response.blob()
-      
+
       // Create object URL from blob
       const blobUrl = window.URL.createObjectURL(blob)
-      
+
       // Create download link
-    const link = document.createElement('a')
+      const link = document.createElement('a')
       link.href = blobUrl
-    link.download = image.filename
+      link.download = image.filename
       document.body.appendChild(link)
-    link.click()
-      
+      link.click()
+
       // Cleanup
       document.body.removeChild(link)
       window.URL.revokeObjectURL(blobUrl)
@@ -130,6 +152,7 @@ export default function ImageModal({ image, user, onClose, onFindSimilar, onMeta
     const currentTags = metadata?.tags && Array.isArray(metadata.tags) ? [...metadata.tags] : []
     setEditedTags(currentTags)
     setEditingTags(true)
+    setTagNotice(null)
     logDebug('Entering tag edit mode', { tagCount: currentTags.length })
   }
 
@@ -137,6 +160,7 @@ export default function ImageModal({ image, user, onClose, onFindSimilar, onMeta
     setEditingTags(false)
     setEditedTags([])
     setNewTag('')
+    setTagNotice(null)
   }
 
   const handleRemoveTag = (indexToRemove) => {
@@ -156,28 +180,27 @@ export default function ImageModal({ image, user, onClose, onFindSimilar, onMeta
         return updated
       })
       setNewTag('')
+      setTagNotice(null)
       // Auto-focus back to input for better UX
-      setTimeout(() => {
-        const input = document.querySelector('input[placeholder="Add new tag..."]')
-        if (input) input.focus()
-      }, 0)
+      setTimeout(() => tagInputRef.current?.focus(), 0)
     } else if (trimmedTag) {
       // Tag already exists - provide feedback
-      alert('This tag already exists')
+      setTagNotice('This tag already exists.')
     }
   }
 
   const handleSaveTags = async () => {
     if (!metadata) return
-    
+
     setSavingTags(true)
-    
+    setTagNotice(null)
+
     try {
       // Ensure editedTags is an array
       const tagsToSave = Array.isArray(editedTags) ? [...editedTags] : []
-      
+
       logDebug('Saving tags', { imageId: image.id, tagCount: tagsToSave.length })
-      
+
       // Update metadata in database
       const { data, error } = await supabase
         .from('image_metadata')
@@ -197,7 +220,7 @@ export default function ImageModal({ image, user, onClose, onFindSimilar, onMeta
 
       // Update local state with fresh data from database
       setMetadata(data)
-      
+
       // Update parent component
       if (onMetadataUpdate) {
         onMetadataUpdate(image.id, data)
@@ -207,100 +230,155 @@ export default function ImageModal({ image, user, onClose, onFindSimilar, onMeta
       setNewTag('')
     } catch (error) {
       logError('Error saving tags', error, { imageId: image.id })
-      alert(`Failed to save tags: ${error.message || 'Please try again.'}`)
+      setTagNotice(`Failed to save tags: ${error.message || 'Please try again.'}`)
     } finally {
       setSavingTags(false)
     }
   }
 
+  // Keyboard: Esc closes (or cancels tag editing), arrows move through the loaded images.
+  const keyHandlerRef = useRef()
+  keyHandlerRef.current = (e) => {
+    const typing = ['INPUT', 'TEXTAREA'].includes(e.target?.tagName)
+    if (e.key === 'Escape') {
+      if (editingTags) handleCancelEdit()
+      else onClose()
+    } else if (!typing && !editingTags && onNavigate) {
+      if (e.key === 'ArrowLeft') onNavigate(-1)
+      if (e.key === 'ArrowRight') onNavigate(1)
+    }
+  }
+  useEffect(() => {
+    const onKey = (e) => keyHandlerRef.current(e)
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
+
+  // Lock page scroll behind the viewer, move focus in, and hand it back on close.
+  useEffect(() => {
+    const previouslyFocused = document.activeElement
+    const prevOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    rootRef.current?.focus()
+    return () => {
+      document.body.style.overflow = prevOverflow
+      if (previouslyFocused && document.contains(previouslyFocused)) previouslyFocused.focus?.()
+    }
+  }, [])
+
+  const state = analysisState({ image_metadata: [metadata] }, startFailed)
+  const tags = Array.isArray(metadata?.tags) ? metadata.tags : []
+  const colors = Array.isArray(metadata?.colors) ? metadata.colors : []
+  const canNavigate = position && position.total > 1 && onNavigate
+
   return (
-    <div className="fixed inset-0 bg-black bg-opacity-75 dark:bg-opacity-80 flex items-center justify-center z-50 p-4" onClick={onClose}>
-      <div
-        className="bg-white dark:bg-gray-800 rounded-lg max-w-4xl w-full max-h-[90vh] overflow-y-auto"
-        onClick={(e) => e.stopPropagation()}
-      >
-        {/* Header */}
-        <div className="flex items-center justify-between p-4 border-b border-gray-200 dark:border-gray-700">
-          <h2 className="text-lg font-semibold text-gray-900 dark:text-white truncate min-w-0 flex-1 mr-4" title={image.filename}>
+    <div
+      ref={rootRef}
+      tabIndex={-1}
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Image details: ${image.filename}`}
+      className="workspace fixed inset-0 z-50 flex flex-col bg-wk-bg outline-none"
+    >
+      {/* Top bar */}
+      <div className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-wk-line px-3 sm:px-5">
+        <button
+          type="button"
+          onClick={onClose}
+          className="flex items-center gap-2 p-2 font-mono text-xs uppercase tracking-wider text-wk-dim transition hover:text-wk-text"
+          aria-label="Close"
+        >
+          <X className="h-5 w-5" />
+          <span className="hidden sm:inline">Close · Esc</span>
+        </button>
+        <div className="min-w-0 text-center">
+          <p className="truncate font-mono text-xs text-wk-text" title={image.filename}>
             {image.filename}
-          </h2>
-          <button
-            onClick={onClose}
-            className="p-2 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg transition flex-shrink-0"
-          >
-            <X className="w-5 h-5 text-gray-500 dark:text-gray-400" />
-          </button>
+          </p>
         </div>
+        <div className="flex items-center gap-1">
+          {canNavigate && (
+            <>
+              <span className="mr-1 hidden font-mono text-[11px] text-wk-dim sm:inline">
+                {position.index + 1} / {position.total}
+              </span>
+              <button type="button" onClick={() => onNavigate(-1)} aria-label="Previous image" className="p-2 text-wk-dim transition hover:text-wk-text">
+                <ChevronLeft className="h-5 w-5" />
+              </button>
+              <button type="button" onClick={() => onNavigate(1)} aria-label="Next image" className="p-2 text-wk-dim transition hover:text-wk-text">
+                <ChevronRight className="h-5 w-5" />
+              </button>
+            </>
+          )}
+        </div>
+      </div>
 
-        {/* Content */}
-        <div className="p-6">
-          <div className="grid md:grid-cols-2 gap-6">
-            {/* Image */}
-            <div>
-              <img
-                src={image.original_path}
-                alt={image.filename}
-                className="w-full rounded-lg"
-              />
-              <div className="mt-4 flex space-x-2">
-                <button
-                  onClick={handleDownload}
-                  disabled={downloading}
-                  className="flex items-center space-x-2 px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition disabled:opacity-50 disabled:cursor-not-allowed"
-                >
-                  <Download className="w-4 h-4" />
-                  <span>{downloading ? 'Downloading...' : 'Download'}</span>
-                </button>
-                {metadata?.tags && metadata.tags.length > 0 && (
-                  <button
-                    onClick={handleFindSimilar}
-                    disabled={loadingSimilar}
-                  className="flex items-center space-x-2 px-4 py-2 bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-200 rounded-lg hover:bg-gray-300 dark:hover:bg-gray-600 transition disabled:opacity-50"
-                  >
-                    <Search className="w-4 h-4" />
-                    <span>{loadingSimilar ? 'Finding...' : 'Find Similar'}</span>
-                  </button>
-                )}
+      <div className="wk-scroll min-h-0 flex-1 overflow-y-auto lg:overflow-hidden">
+        <div className="flex min-h-full flex-col lg:h-full lg:flex-row">
+          {/* Stage */}
+          <div className="relative flex h-[52vh] shrink-0 items-center justify-center bg-wk-mount p-4 sm:p-8 lg:h-full lg:flex-1">
+            <img
+              key={image.id}
+              src={image.original_path}
+              alt={image.filename}
+              className="lp-pop max-h-full max-w-full object-contain"
+            />
+          </div>
+
+          {/* Dossier */}
+          <aside className="wk-scroll border-wk-line bg-wk-raise lg:h-full lg:w-[460px] lg:shrink-0 lg:overflow-y-auto lg:border-l xl:w-[500px]">
+            <div className="space-y-8 p-5 sm:p-8">
+              <div className="flex items-center justify-between gap-3">
+                <WkLabel className="!text-wk-accent">AI analysis</WkLabel>
+                <span className="font-mono text-[11px] uppercase tracking-wider text-wk-dim">
+                  {state === 'ready' ? (metadata?.ai_processing_status === 'completed' ? 'Completed' : 'Available') : state === 'processing' ? 'In progress' : state === 'failed' ? 'Failed' : 'Not started'}
+                </span>
               </div>
-            </div>
 
-            {/* Metadata */}
-            <div className="space-y-6">
-              {/* Processing Status */}
-              {metadata?.ai_processing_status === 'processing' || metadata?.ai_processing_status === 'pending' ? (
-                <div className="text-center py-8">
-                  <div className="w-12 h-12 border-4 border-blue-600 dark:border-blue-400 border-t-transparent rounded-full animate-spin mx-auto mb-4" />
-                  <p className="text-gray-600 dark:text-gray-400">AI is analyzing this image...</p>
+              {/* Processing status */}
+              {state === 'processing' ? (
+                <div className="border border-wk-line py-10 text-center">
+                  <div className="mx-auto mb-4 h-10 w-10 animate-spin rounded-full border-2 border-wk-accent border-t-transparent" />
+                  <p className="text-wk-text">AI is analyzing this image...</p>
+                  <p className="mt-1 px-6 text-sm text-wk-dim">{STATE_HINT.processing}</p>
                 </div>
-              ) : metadata?.ai_processing_status === 'failed' ? (
-                <div className="text-center py-8">
-                  <p className="text-red-600 dark:text-red-400">AI processing failed. Please try again.</p>
+              ) : state === 'pending' || state === 'notStarted' ? (
+                <div className="border border-wk-line px-6 py-10 text-center">
+                  <p className="font-display text-3xl leading-tight">
+                    {state === 'pending' ? 'Waiting for analysis to start.' : 'Analysis was not started.'}
+                  </p>
+                  <p className="mt-3 text-sm text-wk-dim">{STATE_HINT[state]}</p>
+                </div>
+              ) : state === 'failed' ? (
+                <div className="border border-wk-danger/50 px-6 py-10 text-center">
+                  <p className="font-display text-3xl leading-tight text-wk-danger">AI analysis failed.</p>
+                  <p className="mt-3 text-sm text-wk-dim">{STATE_HINT.failed}</p>
                 </div>
               ) : (
                 <>
                   {/* Description */}
                   {metadata?.description && (
                     <div>
-                      <h3 className="text-sm font-semibold text-gray-700 dark:text-gray-300 mb-2">Description</h3>
-                      <p className="text-gray-600 dark:text-gray-400">{metadata.description}</p>
+                      <WkLabel>Description</WkLabel>
+                      <p className="mt-3 font-display text-3xl leading-snug">{metadata.description}</p>
                     </div>
                   )}
 
                   {/* Tags */}
-                    <div>
-                    <div className="flex items-center justify-between mb-2">
-                      <h3 className="text-sm font-semibold text-gray-700 dark:text-gray-300">Tags</h3>
+                  <div>
+                    <div className="mb-3 flex items-center justify-between">
+                      <WkLabel>Tags</WkLabel>
                       {!editingTags && (
                         <button
                           onClick={handleEditTags}
-                          className="flex items-center space-x-1 text-xs text-blue-600 dark:text-blue-400 hover:text-blue-700 dark:hover:text-blue-300"
+                          className="flex items-center gap-1.5 font-mono text-[11px] uppercase tracking-wider text-wk-accent hover:opacity-80"
                         >
-                          <Edit2 className="w-3 h-3" />
+                          <Edit2 className="h-3 w-3" />
                           <span>Edit</span>
                         </button>
                       )}
                     </div>
-                    
+
                     {editingTags ? (
                       <div className="space-y-3">
                         {/* Editable tags */}
@@ -308,146 +386,189 @@ export default function ImageModal({ image, user, onClose, onFindSimilar, onMeta
                           {editedTags.map((tag, idx) => (
                             <span
                               key={idx}
-                              className="inline-flex items-center space-x-1 px-3 py-1 bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-300 rounded-full text-sm"
+                              className="inline-flex items-center gap-1 border border-wk-accent/60 px-2.5 py-1 font-mono text-xs text-wk-accent"
                             >
                               <span>{tag}</span>
                               <button
                                 onClick={() => handleRemoveTag(idx)}
-                                className="ml-1 hover:text-red-600"
+                                className="ml-1 p-0.5 hover:text-wk-danger"
                                 type="button"
+                                aria-label={`Remove tag ${tag}`}
                               >
-                                <X className="w-3 h-3" />
+                                <X className="h-3 w-3" />
                               </button>
                             </span>
                           ))}
                         </div>
-                        
+
                         {/* Add new tag */}
-                        <div className="space-y-2">
-                          <div className="flex space-x-2">
-                            <input
-                              type="text"
-                              value={newTag}
-                              onChange={(e) => setNewTag(e.target.value)}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter') {
-                                  e.preventDefault()
-                                  handleAddTag()
-                                }
-                              }}
-                              placeholder="Type tag and press Enter or click +"
-                              className="flex-1 px-3 py-1 border border-gray-300 dark:border-gray-600 rounded-lg text-sm focus:ring-2 focus:ring-blue-500 focus:border-transparent bg-white dark:bg-gray-700 text-gray-900 dark:text-white placeholder-gray-400 dark:placeholder-gray-500"
-                              autoFocus
-                            />
-                            <button
-                              onClick={handleAddTag}
-                              disabled={!newTag.trim()}
-                              type="button"
-                              className="px-4 py-1 bg-green-600 text-white rounded-lg hover:bg-green-700 transition disabled:opacity-50 disabled:cursor-not-allowed flex items-center space-x-1"
-                              title="Add tag"
-                            >
-                              <Plus className="w-4 h-4" />
-                              <span className="text-sm">Add</span>
-                            </button>
-                          </div>
-                          <p className="text-xs text-gray-500 dark:text-gray-400">
-                            Tip: Type a tag and press <kbd className="px-1 py-0.5 bg-gray-100 dark:bg-gray-700 rounded text-xs">Enter</kbd> or click <kbd className="px-1 py-0.5 bg-gray-100 dark:bg-gray-700 rounded text-xs">Add</kbd> to add it to the list above, then click <kbd className="px-1 py-0.5 bg-gray-100 dark:bg-gray-700 rounded text-xs">Save</kbd> when done
-                          </p>
+                        <div className="flex gap-2">
+                          <input
+                            ref={tagInputRef}
+                            type="text"
+                            value={newTag}
+                            onChange={(e) => setNewTag(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault()
+                                handleAddTag()
+                              }
+                            }}
+                            placeholder="Add new tag..."
+                            aria-label="New tag"
+                            className="min-w-0 flex-1 border border-wk-line bg-wk-bg px-3 py-2 font-mono text-sm text-wk-text placeholder-wk-dim/70 focus:border-wk-accent"
+                            autoFocus
+                          />
+                          <button
+                            onClick={handleAddTag}
+                            disabled={!newTag.trim()}
+                            type="button"
+                            className="flex items-center gap-1 border border-wk-line px-3 py-2 font-mono text-xs uppercase tracking-wider transition hover:border-wk-accent disabled:cursor-not-allowed disabled:opacity-40"
+                            title="Add tag"
+                          >
+                            <Plus className="h-4 w-4" />
+                            <span>Add</span>
+                          </button>
                         </div>
-                        
+                        <p className="font-mono text-[11px] leading-relaxed text-wk-dim">
+                          Press Enter or Add to add the tag, then Save when you are done.
+                        </p>
+                        {tagNotice && (
+                          <p role="alert" className="font-mono text-xs text-wk-danger">
+                            {tagNotice}
+                          </p>
+                        )}
+
                         {/* Save/Cancel buttons */}
-                        <div className="flex space-x-2">
+                        <div className="flex gap-2">
                           <button
                             onClick={handleSaveTags}
                             disabled={savingTags}
                             type="button"
-                            className="flex items-center space-x-1 px-3 py-1 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition disabled:opacity-50 text-sm"
+                            className="flex items-center gap-1.5 bg-signal px-4 py-2 font-mono text-xs font-medium uppercase tracking-wider text-[#0e0d0c] transition hover:bg-[#f0b458] disabled:opacity-50"
                           >
-                            <Save className="w-3 h-3" />
+                            <Save className="h-3.5 w-3.5" />
                             <span>{savingTags ? 'Saving...' : 'Save'}</span>
                           </button>
                           <button
                             onClick={handleCancelEdit}
                             disabled={savingTags}
                             type="button"
-                            className="flex items-center space-x-1 px-3 py-1 bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-200 rounded-lg hover:bg-gray-300 dark:hover:bg-gray-600 transition disabled:opacity-50 text-sm"
+                            className="flex items-center gap-1.5 border border-wk-line px-4 py-2 font-mono text-xs uppercase tracking-wider transition hover:border-wk-dim disabled:opacity-50"
                           >
-                            <X className="w-3 h-3" />
+                            <X className="h-3.5 w-3.5" />
                             <span>Cancel</span>
                           </button>
                         </div>
                       </div>
-                    ) : (
-                      Array.isArray(metadata?.tags) && metadata.tags.length > 0 ? (
+                    ) : tags.length > 0 ? (
                       <div className="flex flex-wrap gap-2">
-                        {metadata.tags.map((tag, idx) => (
-                          <span
-                            key={idx}
-                              className="px-3 py-1 bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-300 rounded-full text-sm"
-                          >
+                        {tags.map((tag, idx) => (
+                          <span key={idx} className="border border-wk-line px-2.5 py-1 font-mono text-xs text-wk-accent">
                             {tag}
                           </span>
                         ))}
                       </div>
-                      ) : (
-                        <p className="text-sm text-gray-500 dark:text-gray-400">No tags yet. Click Edit to add tags.</p>
-                      )
+                    ) : (
+                      <p className="text-sm text-wk-dim">No tags yet. Click Edit to add tags.</p>
                     )}
-                    </div>
+                    {!editingTags && tagNotice && (
+                      <p role="alert" className="mt-2 font-mono text-xs text-wk-danger">
+                        {tagNotice}
+                      </p>
+                    )}
+                  </div>
 
                   {/* Colors */}
-                  {metadata?.colors && metadata.colors.length > 0 && (
+                  {colors.length > 0 && (
                     <div>
-                      <h3 className="text-sm font-semibold text-gray-700 dark:text-gray-300 mb-2">Dominant Colors</h3>
-                      <div className="flex gap-2">
-                        {metadata.colors.map((color, idx) => (
-                          <div key={idx} className="text-center">
-                            <div
-                              className="w-16 h-16 rounded-lg border-2 border-gray-200 dark:border-gray-600 mb-1"
+                      <WkLabel>Dominant colors</WkLabel>
+                      <div className="mt-3 flex flex-wrap gap-3">
+                        {colors.map((color, idx) => (
+                          <button
+                            key={idx}
+                            type="button"
+                            onClick={() => onColorClick && onColorClick(color)}
+                            disabled={!onColorClick}
+                            title={onColorClick ? `Filter the gallery by ${color}` : color}
+                            className="group text-left disabled:cursor-default"
+                          >
+                            <span
+                              className="block h-16 w-16 border border-wk-text/20 transition group-hover:border-wk-accent"
                               style={{ backgroundColor: color }}
                             />
-                            <p className="text-xs text-gray-600 dark:text-gray-400">{color}</p>
-                          </div>
+                            <span className="mt-1.5 block font-mono text-[11px] text-wk-dim">{color}</span>
+                          </button>
                         ))}
                       </div>
+                      {onColorClick && (
+                        <p className="mt-2 font-mono text-[11px] text-wk-dim">Select a color to filter your library by it.</p>
+                      )}
                     </div>
                   )}
-
-                  {/* Upload Date */}
-                  <div>
-                    <h3 className="text-sm font-semibold text-gray-700 dark:text-gray-300 mb-2">Uploaded</h3>
-                    <p className="text-gray-600 dark:text-gray-400">
-                      {new Date(image.uploaded_at).toLocaleString()}
-                    </p>
-                  </div>
                 </>
               )}
-            </div>
-          </div>
 
-          {/* Similar Images */}
-          {similarImages.length > 0 && (
-            <div className="mt-6 pt-6 border-t border-gray-200 dark:border-gray-700">
-              <h3 className="text-sm font-semibold text-gray-700 dark:text-gray-300 mb-4">Similar Images</h3>
-              <div className="grid grid-cols-5 gap-2">
-                {similarImages.map((similar) => (
-                  <img
-                    key={similar.id}
-                    src={similar.thumbnail_path || similar.original_path}
-                    alt={similar.filename}
-                    className="w-full aspect-square object-cover rounded-lg cursor-pointer hover:opacity-75 transition"
-                    onClick={() => {
-                      // Update modal with similar image
-                      window.location.reload() // Simple refresh, could be improved
-                    }}
-                  />
-                ))}
+              {/* File details */}
+              <dl className="grid grid-cols-[auto_1fr] gap-x-6 gap-y-2 border-t border-wk-line pt-6 font-mono text-xs">
+                <dt className="text-wk-dim">File</dt>
+                <dd className="min-w-0 break-words text-wk-text">{image.filename}</dd>
+                <dt className="text-wk-dim">Uploaded</dt>
+                <dd className="text-wk-text">{new Date(image.uploaded_at).toLocaleString()}</dd>
+                <dt className="text-wk-dim">ID</dt>
+                <dd className="text-wk-text">#{image.id}</dd>
+              </dl>
+
+              {/* Actions */}
+              <div className="flex flex-wrap gap-3">
+                <button
+                  onClick={handleDownload}
+                  disabled={downloading}
+                  className="flex items-center gap-2 bg-signal px-5 py-3 text-sm font-semibold text-[#0e0d0c] transition hover:bg-[#f0b458] disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <Download className="h-4 w-4" />
+                  <span>{downloading ? 'Downloading...' : 'Download'}</span>
+                </button>
+                {metadata?.tags && metadata.tags.length > 0 && (
+                  <button
+                    onClick={handleFindSimilar}
+                    disabled={loadingSimilar}
+                    className="flex items-center gap-2 border border-wk-line px-5 py-3 text-sm font-medium transition hover:border-wk-accent disabled:opacity-50"
+                  >
+                    <Search className="h-4 w-4" />
+                    <span>{loadingSimilar ? 'Finding...' : 'Find Similar'}</span>
+                  </button>
+                )}
               </div>
+
+              {/* Similar Images */}
+              {similarImages.length > 0 && (
+                <div className="border-t border-wk-line pt-6">
+                  <WkLabel>Similar images</WkLabel>
+                  <div className="mt-3 grid grid-cols-5 gap-2">
+                    {similarImages.map((similar) => (
+                      <button
+                        key={similar.id}
+                        type="button"
+                        onClick={() => onSelectImage && onSelectImage(similar)}
+                        aria-label={`Open similar image ${similar.filename}`}
+                        title={similar.filename}
+                        className="aspect-square overflow-hidden border border-wk-line bg-wk-mount transition hover:border-wk-accent"
+                      >
+                        <img
+                          src={similar.thumbnail_path || similar.original_path}
+                          alt={similar.filename}
+                          className="h-full w-full object-cover"
+                        />
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
-          )}
+          </aside>
         </div>
       </div>
     </div>
   )
 }
-
