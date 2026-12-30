@@ -127,6 +127,98 @@ _blip_processor = None
 _blip_model = None
 _model_lock = asyncio.Lock()  # Protects model loading only (prevents meta tensor errors)
 
+# Load BLIP model locally with thread-safe initialization
+async def ensure_model_loaded():
+    """Thread-safe model loading"""
+    global _blip_processor, _blip_model
+    
+    from transformers import BlipProcessor, BlipForConditionalGeneration
+    from concurrent.futures import ThreadPoolExecutor
+    # Use lock to prevent concurrent model loading
+    async with _model_lock:
+        # Double-check after acquiring lock (pattern for thread-safe singleton)
+        if _blip_processor is None or _blip_model is None:
+            log_info("Loading BLIP model (first time: 2-5 minutes download on Railway, then cached)")
+            
+            # Load model in thread pool to avoid blocking
+            def load_model():
+                import sys
+                try:
+                    # Force log flush - print will definitely show in Railway logs
+                    print("=" * 80, file=sys.stderr, flush=True)
+                    print("MODEL DOWNLOAD STARTED - This may take 5-10 minutes on Railway", file=sys.stderr, flush=True)
+                    print("=" * 80, file=sys.stderr, flush=True)
+                    log_info("Starting model download from Hugging Face")
+                    
+                    # Enable Hugging Face progress bars (will show download progress)
+                    import os
+                    os.environ["TRANSFORMERS_VERBOSITY"] = "info"
+                    
+                    log_info("Downloading processor (tokenizer/config)...")
+                    print("[MODEL] Downloading processor...", file=sys.stderr, flush=True)
+                    processor = BlipProcessor.from_pretrained("Salesforce/blip-image-captioning-base")
+                    print("[MODEL] Processor downloaded!", file=sys.stderr, flush=True)
+                    log_info("Processor loaded successfully")
+                    
+                    log_info("Downloading model weights (~1.5GB - this takes 5-10 minutes on Railway)")
+                    print("[MODEL] Downloading model weights (~1.5GB)...", file=sys.stderr, flush=True)
+                    print("[MODEL] This may take 5-10 minutes on Railway's free tier", file=sys.stderr, flush=True)
+                    model = BlipForConditionalGeneration.from_pretrained("Salesforce/blip-image-captioning-base")
+                    print("[MODEL] Model weights downloaded!", file=sys.stderr, flush=True)
+                    log_info("Model weights downloaded successfully")
+                    
+                    print("[MODEL] Moving model to CPU...", file=sys.stderr, flush=True)
+                    log_info("Moving model to CPU")
+                    # Ensure model is on CPU explicitly
+                    model = model.to("cpu")
+                    model.eval()  # Set to evaluation mode
+                    print("[MODEL] Model ready on CPU!", file=sys.stderr, flush=True)
+                    log_info("Model ready on CPU")
+                    
+                    print("=" * 80, file=sys.stderr, flush=True)
+                    print("MODEL DOWNLOAD COMPLETE - Ready to process images", file=sys.stderr, flush=True)
+                    print("=" * 80, file=sys.stderr, flush=True)
+                    
+                    return processor, model
+                except Exception as load_error:
+                    print("=" * 80, file=sys.stderr, flush=True)
+                    print(f"MODEL DOWNLOAD FAILED: {type(load_error).__name__}: {str(load_error)}", file=sys.stderr, flush=True)
+                    print("=" * 80, file=sys.stderr, flush=True)
+                    log_error("Error during model loading", load_error)
+                    import traceback
+                    traceback.print_exc(file=sys.stderr)
+                    raise
+            
+            loop = asyncio.get_event_loop()
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                _blip_processor, _blip_model = await loop.run_in_executor(executor, load_model)
+            
+            log_info("Model loaded and cached successfully")
+        else:
+            log_debug("Using cached BLIP model")
+
+
+_preload_task = None  # keep a reference so the background task isn't garbage collected
+
+@app.on_event("startup")
+async def preload_model_on_startup():
+    """Start loading the BLIP model in the background as soon as the server boots,
+    so the first upload doesn't have to wait for it. The server accepts requests
+    immediately; uploads that arrive mid-load simply wait on the same lock."""
+    global _preload_task
+    if AI_SERVICE != "huggingface":
+        return
+
+    async def _preload():
+        try:
+            await ensure_model_loaded()
+        except Exception as e:
+            # Not fatal: the model will be retried on the first upload
+            log_error("Model preload failed, will retry on first upload", e)
+
+    _preload_task = asyncio.create_task(_preload())
+
+
 async def process_with_huggingface(image_url: str) -> dict:
     """Process image using Hugging Face Transformers (LOCAL - FREE, runs on your machine!)"""
     from transformers import BlipProcessor, BlipForConditionalGeneration
@@ -189,73 +281,6 @@ async def process_with_huggingface(image_url: str) -> dict:
                              image_url_preview=image_url[:50] if image_url else None)
                     raise Exception(f"Failed to download image: {e}")
     
-    # Load BLIP model locally with thread-safe initialization
-    async def ensure_model_loaded():
-        """Thread-safe model loading"""
-        global _blip_processor, _blip_model
-        
-        # Use lock to prevent concurrent model loading
-        async with _model_lock:
-            # Double-check after acquiring lock (pattern for thread-safe singleton)
-            if _blip_processor is None or _blip_model is None:
-                log_info("Loading BLIP model (first time: 2-5 minutes download on Railway, then cached)")
-                
-                # Load model in thread pool to avoid blocking
-                def load_model():
-                    import sys
-                    try:
-                        # Force log flush - print will definitely show in Railway logs
-                        print("=" * 80, file=sys.stderr, flush=True)
-                        print("MODEL DOWNLOAD STARTED - This may take 5-10 minutes on Railway", file=sys.stderr, flush=True)
-                        print("=" * 80, file=sys.stderr, flush=True)
-                        log_info("Starting model download from Hugging Face")
-                        
-                        # Enable Hugging Face progress bars (will show download progress)
-                        import os
-                        os.environ["TRANSFORMERS_VERBOSITY"] = "info"
-                        
-                        log_info("Downloading processor (tokenizer/config)...")
-                        print("[MODEL] Downloading processor...", file=sys.stderr, flush=True)
-                        processor = BlipProcessor.from_pretrained("Salesforce/blip-image-captioning-base")
-                        print("[MODEL] Processor downloaded!", file=sys.stderr, flush=True)
-                        log_info("Processor loaded successfully")
-                        
-                        log_info("Downloading model weights (~1.5GB - this takes 5-10 minutes on Railway)")
-                        print("[MODEL] Downloading model weights (~1.5GB)...", file=sys.stderr, flush=True)
-                        print("[MODEL] This may take 5-10 minutes on Railway's free tier", file=sys.stderr, flush=True)
-                        model = BlipForConditionalGeneration.from_pretrained("Salesforce/blip-image-captioning-base")
-                        print("[MODEL] Model weights downloaded!", file=sys.stderr, flush=True)
-                        log_info("Model weights downloaded successfully")
-                        
-                        print("[MODEL] Moving model to CPU...", file=sys.stderr, flush=True)
-                        log_info("Moving model to CPU")
-                        # Ensure model is on CPU explicitly
-                        model = model.to("cpu")
-                        model.eval()  # Set to evaluation mode
-                        print("[MODEL] Model ready on CPU!", file=sys.stderr, flush=True)
-                        log_info("Model ready on CPU")
-                        
-                        print("=" * 80, file=sys.stderr, flush=True)
-                        print("MODEL DOWNLOAD COMPLETE - Ready to process images", file=sys.stderr, flush=True)
-                        print("=" * 80, file=sys.stderr, flush=True)
-                        
-                        return processor, model
-                    except Exception as load_error:
-                        print("=" * 80, file=sys.stderr, flush=True)
-                        print(f"MODEL DOWNLOAD FAILED: {type(load_error).__name__}: {str(load_error)}", file=sys.stderr, flush=True)
-                        print("=" * 80, file=sys.stderr, flush=True)
-                        log_error("Error during model loading", load_error)
-                        import traceback
-                        traceback.print_exc(file=sys.stderr)
-                        raise
-                
-                loop = asyncio.get_event_loop()
-                with ThreadPoolExecutor(max_workers=1) as executor:
-                    _blip_processor, _blip_model = await loop.run_in_executor(executor, load_model)
-                
-                log_info("Model loaded and cached successfully")
-            else:
-                log_debug("Using cached BLIP model")
             
     # Ensure model is loaded before processing
     await ensure_model_loaded()

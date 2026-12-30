@@ -1,0 +1,36 @@
+name: Deploy backend to Hugging Face Space
+
+# Runs whenever backend code is pushed to master (or manually from the Actions tab).
+on:
+  push:
+    branches: [master]
+    paths:
+      - "backend/**"
+  workflow_dispatch:
+
+env:
+  # https://huggingface.co/spaces/<HF_USERNAME>/<HF_SPACE_NAME>
+  HF_USERNAME: upaks
+  HF_SPACE_NAME: ai-image-gallery-api
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Push backend/ to the Space
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          # The Space needs Dockerfile, main.py and README.md (with its HF config
+          # header) at its own root, so only the contents of backend/ are pushed.
+          cd backend
+          git init -b main
+          git config user.name "github-actions"
+          git config user.email "actions@users.noreply.github.com"
+          git add .
+          git commit -m "Deploy from GitHub: ${GITHUB_SHA}"
+          git push --force \
+            "https://${HF_USERNAME}:${HF_TOKEN}@huggingface.co/spaces/${HF_USERNAME}/${HF_SPACE_NAME}" \
+            main:main
