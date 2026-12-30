@@ -5,11 +5,30 @@ import { ThemeProvider } from './contexts/ThemeContext'
 import SignIn from './pages/SignIn'
 import SignUp from './pages/SignUp'
 import Gallery from './pages/Gallery'
+import Landing from './pages/Landing'
 import './App.css'
+
+// Supabase keeps a signed-in session in localStorage (sb-<ref>-auth-token) and can also
+// receive one through the URL after an email link. If neither is present the visitor is
+// certainly signed out, so there is nothing to wait for and no spinner is needed.
+function mayHaveSession() {
+  try {
+    const { hash, search } = window.location
+    if (/access_token|refresh_token|error_description/.test(hash) || /[?&]code=/.test(search)) return true
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i)
+      if (key && /^sb-.+-auth-token/.test(key)) return true
+    }
+    return false
+  } catch {
+    return true // storage unavailable: fall back to waiting for Supabase
+  }
+}
 
 function App() {
   const [user, setUser] = useState(null)
   const [loading, setLoading] = useState(true)
+  const [waitForSession] = useState(mayHaveSession)
 
   useEffect(() => {
     // Check active session
@@ -28,7 +47,7 @@ function App() {
     return () => subscription.unsubscribe()
   }, [])
 
-  if (loading) {
+  if (loading && waitForSession) {
     return (
       <ThemeProvider>
         <div className="min-h-screen flex items-center justify-center bg-white dark:bg-gray-900">
@@ -52,7 +71,7 @@ function App() {
           />
           <Route
             path="/"
-            element={user ? <Gallery user={user} /> : <Navigate to="/signin" replace />}
+            element={user ? <Gallery user={user} /> : <Landing />}
           />
         </Routes>
       </Router>
