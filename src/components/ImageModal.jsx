@@ -1,11 +1,11 @@
 import { useState, useEffect, useRef } from 'react'
 import { supabase } from '../lib/supabase'
-import { X, Search, Download, Edit2, Plus, Save, ChevronLeft, ChevronRight } from 'lucide-react'
+import { X, Search, Download, Edit2, Plus, Save, ChevronLeft, ChevronRight, Trash2, RotateCcw } from 'lucide-react'
 import api from '../lib/api'
 import { signImages } from '../lib/storage'
 import { logDebug, logError } from '../utils/logger'
 import { WkLabel } from './workspace/ui'
-import { analysisState, STATE_HINT } from './workspace/status'
+import { analysisState, canRetryAnalysis, STATE_HINT } from './workspace/status'
 
 /**
  * Image viewer ("dossier"): large image on a dark stage, everything the AI
@@ -19,6 +19,8 @@ export default function ImageModal({
   onClose,
   onFindSimilar,
   onMetadataUpdate,
+  onDelete,
+  onRetryAnalysis,
   onSelectImage,
   onColorClick,
   onNavigate,
@@ -34,6 +36,12 @@ export default function ImageModal({
   const [newTag, setNewTag] = useState('')
   const [savingTags, setSavingTags] = useState(false)
   const [tagNotice, setTagNotice] = useState(null)
+  const [confirmingDelete, setConfirmingDelete] = useState(false)
+  const [deleting, setDeleting] = useState(false)
+  const [deleteError, setDeleteError] = useState(null)
+  const [retrying, setRetrying] = useState(false)
+  const [retryError, setRetryError] = useState(null)
+  const [pollKey, setPollKey] = useState(0)
   const intervalRef = useRef(null)
   const tagInputRef = useRef(null)
   const rootRef = useRef(null)
@@ -97,7 +105,7 @@ export default function ImageModal({
         intervalRef.current = null
       }
     }
-  }, [image.id]) // Only depend on image.id
+  }, [image.id, pollKey]) // Re-runs for another image, or after a retry
 
   const handleFindSimilar = async () => {
     setLoadingSimilar(true)
@@ -145,6 +153,36 @@ export default function ImageModal({
       window.open(image.original_path, '_blank')
     } finally {
       setDownloading(false)
+    }
+  }
+
+  const handleRetry = async () => {
+    if (!onRetryAnalysis || retrying) return
+    setRetrying(true)
+    setRetryError(null)
+    try {
+      await onRetryAnalysis(image)
+      // The parent now shows the image as "processing"; show it here too and restart this
+      // viewer's own polling so the result appears without reopening it.
+      setMetadata((prev) => ({ ...(prev || {}), ai_processing_status: 'processing', updated_at: new Date().toISOString() }))
+      setPollKey((k) => k + 1)
+    } catch (error) {
+      setRetryError('Could not reach the analysis server. Check your connection and try again.')
+    } finally {
+      setRetrying(false)
+    }
+  }
+
+  const handleConfirmDelete = async () => {
+    if (!onDelete || deleting) return
+    setDeleting(true)
+    setDeleteError(null)
+    try {
+      await onDelete(image) // on success the parent closes this viewer
+    } catch (error) {
+      logError('Error deleting image', error, { imageId: image.id })
+      setDeleteError(error?.message || 'The image could not be deleted. Please try again.')
+      setDeleting(false)
     }
   }
 
@@ -242,9 +280,11 @@ export default function ImageModal({
   keyHandlerRef.current = (e) => {
     const typing = ['INPUT', 'TEXTAREA'].includes(e.target?.tagName)
     if (e.key === 'Escape') {
-      if (editingTags) handleCancelEdit()
+      if (deleting) return
+      if (confirmingDelete) setConfirmingDelete(false)
+      else if (editingTags) handleCancelEdit()
       else onClose()
-    } else if (!typing && !editingTags && onNavigate) {
+    } else if (!typing && !editingTags && !confirmingDelete && onNavigate) {
       if (e.key === 'ArrowLeft') onNavigate(-1)
       if (e.key === 'ArrowRight') onNavigate(1)
     }
@@ -271,6 +311,27 @@ export default function ImageModal({
   const tags = Array.isArray(metadata?.tags) ? metadata.tags : []
   const colors = Array.isArray(metadata?.colors) ? metadata.colors : []
   const canNavigate = position && position.total > 1 && onNavigate
+
+  // "Retry analysis" is offered only when the analysis has not happened (or looks lost)
+  const retryAllowed = !!onRetryAnalysis && canRetryAnalysis({ image_metadata: [metadata] }, startFailed)
+  const retryBlock = retryAllowed ? (
+    <div className="mt-6">
+      <button
+        type="button"
+        onClick={handleRetry}
+        disabled={retrying}
+        className="inline-flex items-center gap-2 border border-wk-accent px-5 py-2.5 font-mono text-xs font-medium uppercase tracking-wider text-wk-accent transition hover:bg-wk-accent hover:text-[#0e0d0c] disabled:cursor-not-allowed disabled:opacity-50"
+      >
+        <RotateCcw className={`h-3.5 w-3.5 ${retrying ? 'animate-spin' : ''}`} />
+        <span>{retrying ? 'Starting…' : 'Retry analysis'}</span>
+      </button>
+      {retryError && (
+        <p role="alert" className="mt-3 font-mono text-xs text-wk-danger">
+          {retryError}
+        </p>
+      )}
+    </div>
+  ) : null
 
   return (
     <div
@@ -342,6 +403,7 @@ export default function ImageModal({
                   <div className="mx-auto mb-4 h-10 w-10 animate-spin rounded-full border-2 border-wk-accent border-t-transparent" />
                   <p className="text-wk-text">AI is analyzing this image...</p>
                   <p className="mt-1 px-6 text-sm text-wk-dim">{STATE_HINT.processing}</p>
+                  {retryBlock}
                 </div>
               ) : state === 'pending' || state === 'notStarted' ? (
                 <div className="border border-wk-line px-6 py-10 text-center">
@@ -349,11 +411,13 @@ export default function ImageModal({
                     {state === 'pending' ? 'Waiting for analysis to start.' : 'Analysis was not started.'}
                   </p>
                   <p className="mt-3 text-sm text-wk-dim">{STATE_HINT[state]}</p>
+                  {retryBlock}
                 </div>
               ) : state === 'failed' ? (
                 <div className="border border-wk-danger/50 px-6 py-10 text-center">
                   <p className="font-display text-3xl leading-tight text-wk-danger">AI analysis failed.</p>
                   <p className="mt-3 text-sm text-wk-dim">{STATE_HINT.failed}</p>
+                  {retryBlock}
                 </div>
               ) : (
                 <>
@@ -541,6 +605,54 @@ export default function ImageModal({
                   </button>
                 )}
               </div>
+
+              {/* Delete */}
+              {onDelete && (
+                <div className="border-t border-wk-line pt-6">
+                  {confirmingDelete ? (
+                    <div role="alertdialog" aria-labelledby="delete-title" aria-describedby="delete-desc" className="border border-wk-danger/60 p-4">
+                      <p id="delete-title" className="font-display text-2xl leading-tight">Delete this image permanently?</p>
+                      <p id="delete-desc" className="mt-2 text-sm text-wk-dim">
+                        The image, its thumbnail and its AI analysis will be removed. This can't be undone.
+                      </p>
+                      {deleteError && (
+                        <p role="alert" className="mt-3 font-mono text-xs text-wk-danger">
+                          {deleteError}
+                        </p>
+                      )}
+                      <div className="mt-4 flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={handleConfirmDelete}
+                          disabled={deleting}
+                          className="flex items-center gap-1.5 bg-wk-danger px-4 py-2 font-mono text-xs font-medium uppercase tracking-wider text-white transition hover:opacity-90 disabled:opacity-50"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          <span>{deleting ? 'Deleting…' : 'Delete permanently'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => { setConfirmingDelete(false); setDeleteError(null) }}
+                          disabled={deleting}
+                          autoFocus
+                          className="border border-wk-line px-4 py-2 font-mono text-xs uppercase tracking-wider transition hover:border-wk-dim disabled:opacity-50"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmingDelete(true)}
+                      className="flex items-center gap-2 font-mono text-xs uppercase tracking-wider text-wk-dim transition hover:text-wk-danger"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                      <span>Delete image</span>
+                    </button>
+                  )}
+                </div>
+              )}
 
               {/* Similar Images */}
               {similarImages.length > 0 && (

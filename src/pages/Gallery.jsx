@@ -11,6 +11,7 @@ import { Toast, useWorkspaceChrome } from '../components/workspace/ui'
 import { useTheme } from '../contexts/ThemeContext'
 import { authHeaders } from '../lib/api'
 import { signImages, storagePath } from '../lib/storage'
+import { deleteImage, retryAnalysis } from '../lib/imageActions'
 import { logError } from '../utils/logger'
 
 export default function Gallery({ user }) {
@@ -33,6 +34,7 @@ export default function Gallery({ user }) {
   useWorkspaceChrome(isDark)
   const pollingIntervalRef = useRef(null)
   const imagesRef = useRef([])
+  const deletedRef = useRef(0) // images deleted since page 1 was loaded (keeps "Load more" from skipping one)
   const limit = 20
 
   // Keep imagesRef in sync with images state
@@ -184,13 +186,15 @@ export default function Gallery({ user }) {
     try {
       setLoading(true)
       setSimilarTo(null)
+      if (page === 1) deletedRef.current = 0
+      const shift = page === 1 ? 0 : deletedRef.current
       
       let query = supabase
         .from('images')
         .select('*, image_metadata(*)')
         .eq('user_id', user.id)
         .order('uploaded_at', { ascending: false })
-        .range((page - 1) * limit, page * limit - 1)
+        .range((page - 1) * limit - shift, page * limit - 1 - shift)
 
       // Apply search filter
       if (searchQuery) {
@@ -281,6 +285,60 @@ export default function Gallery({ user }) {
     // This ensures metadata is properly loaded with the images
     loadImages()
     loadTotal()
+  }
+
+  // Permanently delete an image. Throws when nothing was deleted so the viewer can say so.
+  const handleDeleteImage = async (image) => {
+    const { filesRemoved } = await deleteImage(image, user.id)
+    deletedRef.current += 1
+    setImages(prev => {
+      const updated = prev.filter(img => img.id !== image.id)
+      imagesRef.current = updated
+      return updated
+    })
+    setTotalCount(prev => (prev == null ? prev : Math.max(0, prev - 1)))
+    setStartFailedIds(prev => {
+      if (!prev.has(image.id)) return prev
+      const next = new Set(prev)
+      next.delete(image.id)
+      return next
+    })
+    setSelectedImage(null)
+    setNotice(filesRemoved
+      ? { kind: 'success', text: `Deleted ${image.filename}.` }
+      : { kind: 'error', text: `Deleted ${image.filename}, but some of its files could not be removed from storage.` })
+  }
+
+  // Ask the backend to analyse an image again. Throws when the request did not go through.
+  const handleRetryAnalysis = async (image) => {
+    try {
+      const status = await retryAnalysis(image, user.id)
+      setStartFailedIds(prev => {
+        if (!prev.has(image.id)) return prev
+        const next = new Set(prev)
+        next.delete(image.id)
+        return next
+      })
+      // The backend writes "processing" as soon as it accepts the job; show that now
+      // so the polling picks the image up. Any other answer leaves the status as it was.
+      if (status === 'processing') {
+        setImages(prev => {
+          const updated = prev.map(img => {
+            if (img.id !== image.id) return img
+            const current = img.image_metadata?.[0] || {}
+            return { ...img, image_metadata: [{ ...current, ai_processing_status: 'processing', updated_at: new Date().toISOString() }] }
+          })
+          imagesRef.current = updated
+          return updated
+        })
+      } else {
+        setNotice({ kind: 'error', text: 'The server queued the request but could not confirm it started. Try again in a moment.' })
+      }
+    } catch (error) {
+      logError('Error retrying analysis', error, { imageId: image.id })
+      setStartFailedIds(prev => new Set(prev).add(image.id))
+      throw error
+    }
   }
 
   const handleSearch = (query) => {
@@ -599,6 +657,8 @@ export default function Gallery({ user }) {
           onClose={() => setSelectedImage(null)}
           onFindSimilar={handleFindSimilar}
           onMetadataUpdate={updateImageMetadata}
+          onDelete={handleDeleteImage}
+          onRetryAnalysis={handleRetryAnalysis}
           onSelectImage={setSelectedImage}
           onColorClick={(color) => {
             handleColorFilter(color)

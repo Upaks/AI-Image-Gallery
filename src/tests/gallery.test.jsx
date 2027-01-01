@@ -10,7 +10,8 @@ vi.setConfig({ testTimeout: 30000 })
 /* ------------------------------------------------------------------ mocks */
 
 const db = { images: [], count: 0 }
-const calls = { countQueries: [], storageUploads: [], inserts: [] }
+const calls = { countQueries: [], storageUploads: [], inserts: [], deletes: [], removed: [] }
+const flags = { denyImageDelete: false, failStorageRemove: false, failMetaDelete: false }
 
 const exec = (s) => {
   if (s.table === 'images') {
@@ -19,6 +20,13 @@ const exec = (s) => {
       calls.inserts.push(row)
       db.images = [row, ...db.images]
       return { data: row, error: null }
+    }
+    if (s.op === 'delete') {
+      calls.deletes.push(['images', ...s.filters.map((f) => `${f[1]}=${f[2]}`)])
+      if (flags.denyImageDelete) return { data: [], error: null }
+      const id = s.filters.find((f) => f[0] === 'eq' && f[1] === 'id')[2]
+      db.images = db.images.filter((r) => r.id !== id)
+      return { data: [{ id }], error: null }
     }
     if (s.head) {
       calls.countQueries.push(s.countOpts)
@@ -30,6 +38,10 @@ const exec = (s) => {
     return { data: rows, error: null }
   }
   // image_metadata
+  if (s.op === 'delete') {
+    calls.deletes.push(['image_metadata', ...s.filters.map((f) => `${f[1]}=${f[2]}`)])
+    return flags.failMetaDelete ? { data: null, error: { message: 'metadata delete refused' } } : { data: null, error: null }
+  }
   if (s.op === 'insert' || s.op === 'update') return { data: s.payload, error: null }
   let rows = db.images.flatMap((i) => i.image_metadata || [])
   s.filters.forEach(([kind, key, val]) => {
@@ -52,6 +64,7 @@ const builder = (table) => {
     single: () => { s.single = true; return b },
     insert: (p) => { s.op = 'insert'; s.payload = p; return b },
     update: (p) => { s.op = 'update'; s.payload = p; return b },
+    delete: () => { s.op = 'delete'; return b },
     then: (resolve, reject) => Promise.resolve(exec(s)).then(resolve, reject),
   }
   return b
@@ -67,9 +80,14 @@ vi.mock('../lib/supabase', () => ({
           if (file?.name?.startsWith('boom')) return { data: null, error: { message: `storage said no to ${file.name}` } }
           return { data: {}, error: null }
         },
+        remove: async (paths) => {
+          if (flags.failStorageRemove) return { data: null, error: { message: 'storage remove refused' } }
+          calls.removed.push(...paths)
+          return { data: paths.map((name) => ({ name })), error: null }
+        },
         getPublicUrl: (p) => ({ data: { publicUrl: `https://cdn.test/${p}` } }),
         createSignedUrls: async (paths) => ({
-          data: paths.map((p) => ({ path: p, signedUrl: `https://signed.test/${p}?t=1`, error: null })),
+          data: paths.map((p) => ({ path: p, signedUrl: `https://signed.test/storage/v1/object/sign/images/${p}?t=1`, error: null })),
           error: null,
         }),
       }),
@@ -120,6 +138,9 @@ beforeEach(() => {
   calls.countQueries.length = 0
   calls.storageUploads.length = 0
   calls.inserts.length = 0
+  calls.deletes.length = 0
+  calls.removed.length = 0
+  Object.assign(flags, { denyImageDelete: false, failStorageRemove: false, failMetaDelete: false })
   apiPost.mockReset().mockResolvedValue({ data: { status: 'processing' } })
   apiGet.mockReset()
   localStorage.setItem('theme', 'dark')
@@ -334,10 +355,10 @@ describe('Gallery: private storage', () => {
     }]
     renderGallery()
     const tileEl = await tile('private.jpg')
-    await waitFor(() => expect(tileEl.querySelector('img').getAttribute('src')).toBe('https://signed.test/u1/thumbnails/7.jpg?t=1'))
+    await waitFor(() => expect(tileEl.querySelector('img').getAttribute('src')).toBe('https://signed.test/storage/v1/object/sign/images/u1/thumbnails/7.jpg?t=1'))
     fireEvent.click(tileEl)
     const dialog = await screen.findByRole('dialog', { name: /private\.jpg/ })
-    await waitFor(() => expect(within(dialog).getAllByRole('img')[0].getAttribute('src')).toBe('https://signed.test/u1/7.jpg?t=1'))
+    await waitFor(() => expect(within(dialog).getAllByRole('img')[0].getAttribute('src')).toBe('https://signed.test/storage/v1/object/sign/images/u1/7.jpg?t=1'))
   })
 })
 
@@ -358,5 +379,159 @@ describe('Gallery: export', () => {
     // stable storage paths are exported, never links that expire or stop working when private
     db.images.forEach((row) => expect(JSON.stringify(data)).not.toContain('token='))
     click.mockRestore()
+  })
+})
+
+describe('Gallery: delete image', () => {
+  const openViewer = async (name) => {
+    fireEvent.click(await tile(name))
+    return screen.findByRole('dialog', { name: new RegExp(name.replace('.', '\\.')) })
+  }
+
+  it('asks for confirmation first and deletes nothing until confirmed', async () => {
+    renderGallery()
+    const dialog = await openViewer('sunset.jpg')
+    fireEvent.click(await within(dialog).findByRole('button', { name: /delete image/i }))
+    expect(within(dialog).getByText('Delete this image permanently?')).toBeInTheDocument()
+    expect(calls.deletes).toEqual([])
+
+    // Cancel and Escape both back out without deleting
+    fireEvent.click(within(dialog).getByRole('button', { name: /^cancel$/i }))
+    expect(within(dialog).queryByText('Delete this image permanently?')).toBeNull()
+    fireEvent.click(within(dialog).getByRole('button', { name: /delete image/i }))
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(within(dialog).queryByText('Delete this image permanently?')).toBeNull()
+    expect(screen.getByRole('dialog')).toBeInTheDocument() // Escape only closed the confirmation
+    expect(calls.deletes).toEqual([])
+    expect(calls.removed).toEqual([])
+  })
+
+  it('removes the analysis, the image row and both files, then updates the library', async () => {
+    db.images[0].original_path = 'https://proj.supabase.co/storage/v1/object/public/images/u1/111_a.jpg'
+    db.images[0].thumbnail_path = 'https://proj.supabase.co/storage/v1/object/public/images/u1/thumbnails/222_b.jpg'
+    renderGallery()
+    expect(await screen.findByText(/Showing 5 of 12/)).toBeInTheDocument()
+    const dialog = await openViewer('sunset.jpg')
+    fireEvent.click(await within(dialog).findByRole('button', { name: /delete image/i }))
+    fireEvent.click(within(dialog).getByRole('button', { name: /delete permanently/i }))
+
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    expect(screen.queryByRole('button', { name: 'Open sunset.jpg' })).toBeNull()
+    expect(await screen.findByText(/Showing 4 of 11/)).toBeInTheDocument()
+    expect(screen.getByRole('status')).toHaveTextContent('Deleted sunset.jpg.')
+    expect(calls.deletes).toEqual([
+      ['image_metadata', 'image_id=1', 'user_id=u1'],
+      ['images', 'id=1', 'user_id=u1'],
+    ])
+    expect(calls.removed.sort()).toEqual(['u1/111_a.jpg', 'u1/thumbnails/222_b.jpg'])
+  })
+
+  it('keeps the image and says so when nothing could be deleted (no permission)', async () => {
+    flags.denyImageDelete = true
+    renderGallery()
+    const dialog = await openViewer('sunset.jpg')
+    fireEvent.click(await within(dialog).findByRole('button', { name: /delete image/i }))
+    fireEvent.click(within(dialog).getByRole('button', { name: /delete permanently/i }))
+    expect(await within(dialog).findByText(/could not be deleted/i)).toBeInTheDocument()
+    expect(screen.getByRole('dialog')).toBeInTheDocument()
+    expect(calls.removed).toEqual([]) // files are untouched when the row was not deleted
+  })
+
+  it('does not touch the image or files when the analysis cannot be deleted', async () => {
+    flags.failMetaDelete = true
+    renderGallery()
+    const dialog = await openViewer('sunset.jpg')
+    fireEvent.click(await within(dialog).findByRole('button', { name: /delete image/i }))
+    fireEvent.click(within(dialog).getByRole('button', { name: /delete permanently/i }))
+    expect(await within(dialog).findByText('metadata delete refused')).toBeInTheDocument()
+    expect(calls.deletes.map((d) => d[0])).toEqual(['image_metadata'])
+    expect(calls.removed).toEqual([])
+  })
+
+  it('still removes the image from the library if file cleanup fails, and tells the user', async () => {
+    db.images[0].original_path = 'https://proj.supabase.co/storage/v1/object/public/images/u1/111_a.jpg'
+    flags.failStorageRemove = true
+    renderGallery()
+    const dialog = await openViewer('sunset.jpg')
+    fireEvent.click(await within(dialog).findByRole('button', { name: /delete image/i }))
+    fireEvent.click(within(dialog).getByRole('button', { name: /delete permanently/i }))
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Open sunset.jpg' })).toBeNull())
+    expect(screen.getByRole('alert')).toHaveTextContent(/could not be removed from storage/i)
+  })
+
+  it('never deletes files outside the signed-in user\'s own folder', async () => {
+    db.images[0].original_path = 'https://proj.supabase.co/storage/v1/object/public/images/someone-else/x.jpg'
+    db.images[0].thumbnail_path = 'https://proj.supabase.co/storage/v1/object/public/images/u1/../other/y.jpg'
+    renderGallery()
+    const dialog = await openViewer('sunset.jpg')
+    fireEvent.click(await within(dialog).findByRole('button', { name: /delete image/i }))
+    fireEvent.click(within(dialog).getByRole('button', { name: /delete permanently/i }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    expect(calls.removed).toEqual([])
+  })
+})
+
+describe('Gallery: retry analysis', () => {
+  const openViewer = async (name) => {
+    fireEvent.click(await tile(name))
+    return screen.findByRole('dialog', { name: new RegExp(name.replace('.', '\\.')) })
+  }
+  // The real backend marks the image "processing" before it answers
+  const backendAccepts = (imageId) => async () => {
+    const row = db.images.find((i) => i.id === imageId)
+    row.image_metadata = [{ ...row.image_metadata[0], ai_processing_status: 'processing' }]
+    return { data: { status: 'processing', image_id: imageId } }
+  }
+
+  it('offers Retry for failed and waiting images but not for finished or running ones', async () => {
+    renderGallery()
+    let dialog = await openViewer('broken.jpg')
+    expect(await within(dialog).findByRole('button', { name: /retry analysis/i })).toBeInTheDocument()
+    fireEvent.keyDown(window, { key: 'Escape' })
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+
+    dialog = await openViewer('waiting.jpg')
+    expect(await within(dialog).findByRole('button', { name: /retry analysis/i })).toBeInTheDocument()
+    fireEvent.keyDown(window, { key: 'Escape' })
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+
+    dialog = await openViewer('busy.jpg')
+    expect(await within(dialog).findByText('AI is analyzing this image...')).toBeInTheDocument()
+    expect(within(dialog).queryByRole('button', { name: /retry analysis/i })).toBeNull()
+    fireEvent.keyDown(window, { key: 'Escape' })
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+
+    dialog = await openViewer('sunset.jpg')
+    expect(await within(dialog).findByText('a red sunset over the sea')).toBeInTheDocument()
+    expect(within(dialog).queryByRole('button', { name: /retry analysis/i })).toBeNull()
+  })
+
+  it('sends the request for that image and moves it to "analysing"', async () => {
+    apiPost.mockImplementation(backendAccepts(5))
+    renderGallery()
+    const dialog = await openViewer('broken.jpg')
+    fireEvent.click(await within(dialog).findByRole('button', { name: /retry analysis/i }))
+
+    expect(await within(dialog).findByText('AI is analyzing this image...')).toBeInTheDocument()
+    expect(within(dialog).queryByRole('button', { name: /retry analysis/i })).toBeNull()
+    expect(apiPost).toHaveBeenCalledTimes(1)
+    expect(apiPost).toHaveBeenCalledWith('/api/process-image', expect.objectContaining({ image_id: 5, user_id: 'u1' }))
+
+    fireEvent.keyDown(window, { key: 'Escape' })
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    expect(within((await tile('broken.jpg')).closest('figure')).getByText('Analysing')).toBeInTheDocument()
+  })
+
+  it('says so when the server cannot be reached, and lets the user try again', async () => {
+    apiPost.mockRejectedValueOnce(new Error('Network Error'))
+    renderGallery()
+    const dialog = await openViewer('broken.jpg')
+    fireEvent.click(await within(dialog).findByRole('button', { name: /retry analysis/i }))
+    expect(await within(dialog).findByText(/could not reach the analysis server/i)).toBeInTheDocument()
+    expect(within(dialog).getByText('AI analysis failed.')).toBeInTheDocument()
+
+    apiPost.mockImplementation(backendAccepts(5))
+    fireEvent.click(within(dialog).getByRole('button', { name: /retry analysis/i }))
+    expect(await within(dialog).findByText('AI is analyzing this image...')).toBeInTheDocument()
   })
 })

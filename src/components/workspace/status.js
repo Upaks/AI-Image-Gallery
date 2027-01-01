@@ -18,6 +18,23 @@ export function analysisState(image, startFailed = false) {
   return 'ready'
 }
 
+// A job that says "processing" but has not changed for this long was most likely lost
+// (for example the server restarted mid-job), so the user is allowed to start it again.
+export const STALE_PROCESSING_MS = 5 * 60 * 1000
+
+function isStaleProcessing(metadata, now) {
+  const stamp = metadata?.updated_at || metadata?.created_at
+  const t = stamp ? new Date(stamp).getTime() : NaN
+  return Number.isFinite(t) && now - t > STALE_PROCESSING_MS
+}
+
+/** Whether "Retry analysis" makes sense for this image right now. */
+export function canRetryAnalysis(image, startFailed = false, now = Date.now()) {
+  const state = analysisState(image, startFailed)
+  if (state === 'pending' || state === 'notStarted' || state === 'failed') return true
+  return state === 'processing' && isStaleProcessing(image?.image_metadata?.[0], now)
+}
+
 export const STATE_LABEL = {
   processing: 'Analysing',
   pending: 'Awaiting analysis',
