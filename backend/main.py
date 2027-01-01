@@ -230,20 +230,30 @@ async def process_image_with_ai(image_url: str) -> dict:
             log_warn("Unknown AI_SERVICE, using mock", service=AI_SERVICE)
             result = await process_with_mock(image_url)
         
-        # Cache the result
+        # Only a real analysis is accepted, and only a real analysis is cached
+        validate_ai_result(result)
         ai_cache[cache_key] = result
         return result
     except Exception as e:
+        # Do NOT invent placeholder tags/colors here. The caller records the image as
+        # "failed" so the app tells the truth and offers a retry.
         log_error("AI processing error", e, image_url_preview=image_url[:50] if image_url else None)
         import traceback
         if not os.getenv("ENVIRONMENT") == "production":
             traceback.print_exc()  # Only show traceback in dev
-        # Return minimal data on error - don't fail completely
-        return {
-            "tags": ["image", "photo", "picture"],
-            "description": "Image processing encountered an error. Please try again later.",
-            "colors": ["#000000", "#FFFFFF", "#808080"]
-        }
+        raise
+
+
+def validate_ai_result(result) -> None:
+    """Raise unless the AI produced a real description (tags and colors are best-effort)."""
+    if not isinstance(result, dict):
+        raise ValueError("AI returned no result")
+    description = result.get("description")
+    if not isinstance(description, str) or not description.strip():
+        raise ValueError("AI returned no description")
+    for key in ("tags", "colors"):
+        if not isinstance(result.get(key), list):
+            raise ValueError(f"AI returned invalid {key}")
 
 
 # Global model cache to avoid reloading (fixes device mismatch when processing multiple images)
@@ -452,173 +462,19 @@ async def process_with_huggingface(image_url: str) -> dict:
         tags = extract_tags_from_text(caption)
         colors = await extract_colors(image_url)
         
+        # Only what the AI actually produced: no generic filler tags
         return {
-            "tags": tags[:10] if len(tags) >= 5 else tags + ["image", "photo", "picture", "visual", "graphic"][:5-len(tags)],
+            "tags": tags[:10],
             "description": caption[:200] if len(caption) > 200 else caption,
             "colors": colors[:3]
         }
     except Exception as e:
-        error_str = str(e)
         log_error("Hugging Face processing failed", e)
         import traceback
         if not os.getenv("ENVIRONMENT") == "production":
             traceback.print_exc()  # Only show traceback in dev
-        
-        # Fallback - extract colors anyway
-        colors = await extract_colors(image_url)
-        return {
-            "tags": ["image", "photo", "picture", "visual"],
-            "description": "Image uploaded. AI analysis encountered an error.",
-            "colors": colors[:3]
-        }
-    
-    # Download image
-    async with httpx.AsyncClient(timeout=60.0) as client:
-        try:
-            log_debug("Downloading image for Hugging Face API", image_url_preview=image_url[:50] if image_url else None)
-            image_response = await client.get(image_url)
-            image_response.raise_for_status()
-            image_bytes = image_response.content
-            log_debug("Image downloaded", size_bytes=len(image_bytes))
-        except Exception as e:
-            log_error("Failed to download image for Hugging Face API", e, image_url_preview=image_url[:50] if image_url else None)
-            raise Exception(f"Failed to download image: {e}")
-        
-        # Try each model with direct HTTP - Try multiple endpoint formats
-        last_error = None
-        for model_name in models_to_try:
-            try:
-                log_debug("Trying Hugging Face model", model=model_name)
-                
-                # Try multiple endpoint formats
-                # Note: deployed-models collection might not have image captioning models
-                # So we try both deployed-models and regular models endpoints
-                endpoints_to_try = [
-                    f"https://api-inference.huggingface.co/models/{model_name}",
-                    f"https://router.huggingface.co/hf-inference/models/{model_name}",
-                    f"https://inference.huggingface.co/models/{model_name}",
-                    f"https://api-inference.huggingface.co/deployed-models/{model_name}",
-                ]
-                
-                headers = {}
-                if hf_token:
-                    headers["Authorization"] = f"Bearer {hf_token}"
-                
-                response = None
-                working_url = None
-                
-                # Try each endpoint format
-                for api_url in endpoints_to_try:
-                    try:
-                        log_debug("POST to Hugging Face API", endpoint=api_url)
-                        response = await client.post(
-                            api_url,
-                            headers=headers,
-                            content=image_bytes,
-                            timeout=60.0
-                        )
-                        log_debug("Hugging Face API response", status_code=response.status_code, endpoint=api_url)
-                        
-                        # If 410, try next endpoint
-                        if response.status_code == 410:
-                            log_debug("Endpoint deprecated, trying next", endpoint=api_url)
-                            continue
-                        
-                        # If 503, wait and retry same endpoint
-                        if response.status_code == 503:
-                            log_info("Model loading, waiting 20s", endpoint=api_url)
-                            await asyncio.sleep(20)
-                            response = await client.post(
-                                api_url,
-                                headers=headers,
-                                content=image_bytes,
-                                timeout=60.0
-                            )
-                            log_debug("Retry response", status_code=response.status_code, endpoint=api_url)
-                        
-                        # If 200, we found working endpoint!
-                        if response.status_code == 200:
-                            working_url = api_url
-                            break
-                        
-                        # If other error, try next endpoint
-                        if response.status_code not in [200, 503]:
-                            continue
-                            
-                    except Exception as e:
-                        log_warn("Error with Hugging Face endpoint", endpoint=api_url, error=str(e)[:100])
-                        continue
-                
-                # If no working endpoint found
-                if not response or response.status_code != 200:
-                    if response:
-                        error_text = response.text[:200] if hasattr(response, 'text') else ""
-                        log_warn("All Hugging Face endpoints failed", status_code=response.status_code, error_preview=error_text)
-                        last_error = f"HTTP {response.status_code}"
-                    else:
-                        log_warn("All Hugging Face endpoints failed", error="No response")
-                        last_error = "All endpoints failed"
-                    continue
-                
-                # Parse JSON (we already checked status is 200)
-                try:
-                    result = response.json()
-                    log_debug("Got JSON response from Hugging Face", endpoint=working_url)
-                except:
-                    log_warn("Invalid JSON response from Hugging Face", response_preview=response.text[:200] if hasattr(response, 'text') else None)
-                    last_error = "Invalid JSON"
-                    continue
-                
-                # Extract caption
-                caption = None
-                if isinstance(result, list) and len(result) > 0:
-                    if isinstance(result[0], dict):
-                        caption = result[0].get("generated_text", result[0].get("caption", ""))
-                    else:
-                        caption = str(result[0])
-                elif isinstance(result, dict):
-                    caption = result.get("generated_text", result.get("caption", ""))
-                else:
-                    caption = str(result)
-                
-                caption = str(caption).strip() if caption else ""
-                
-                if not caption or len(caption) < 5:
-                    log_warn("Empty caption from Hugging Face")
-                    last_error = "Empty caption"
-                    continue
-                
-                log_info("Caption generated successfully from Hugging Face API", caption_preview=caption[:100])
-                
-                # Extract tags and colors
-                tags = extract_tags_from_text(caption)
-                colors = await extract_colors(image_url)
-                
-                return {
-                    "tags": tags[:10] if len(tags) >= 5 else tags + ["image", "photo", "picture", "visual", "graphic"][:5-len(tags)],
-                    "description": caption[:200] if len(caption) > 200 else caption,
-                    "colors": colors[:3]
-                }
-                
-            except httpx.HTTPStatusError as e:
-                log_error("HTTP error from Hugging Face API", e, status_code=e.response.status_code)
-                last_error = f"HTTP {e.response.status_code}"
-                continue
-            except Exception as e:
-                log_error("Error with Hugging Face model", e, model=model_name)
-                last_error = str(e)[:200]
-                continue
-        
-        # All failed - return fallback
-        log_warn("All Hugging Face models failed, using fallback", last_error=last_error)
-        
-        colors = await extract_colors(image_url)
-        
-        return {
-            "tags": ["image", "photo", "picture", "visual"],
-            "description": "Image uploaded. AI analysis is currently unavailable.",
-            "colors": colors[:3]
-        }
+        # No placeholder result: let the caller mark the image as failed
+        raise
 
 
 async def process_with_openai(image_url: str) -> dict:
@@ -704,10 +560,15 @@ async def process_with_mock(image_url: str) -> dict:
 def extract_tags_from_text(text: str) -> List[str]:
     """Extract potential tags from text"""
     # Simple keyword extraction
-    common_words = {"the", "a", "an", "and", "or", "but", "in", "on", "at", "to", "for", "of", "with", "by", "is", "are", "was", "were"}
+    common_words = {
+        "the", "a", "an", "and", "or", "but", "in", "on", "at", "to", "for", "of", "with", "by",
+        "is", "are", "was", "were", "its", "his", "her", "has", "have", "that", "this", "from",
+        "there", "their", "while", "near", "next", "into", "onto", "over", "under",
+    }
     words = text.lower().replace(",", " ").replace(".", " ").split()
-    tags = [w for w in words if len(w) > 3 and w not in common_words]
-    return list(set(tags))[:10]
+    # Keep short real words too ("dog", "man", "car"); a caption like "a man on a bed" must still yield tags
+    tags = [w for w in words if len(w) > 2 and w not in common_words]
+    return list(dict.fromkeys(tags))[:10]
 
 
 async def extract_colors(image_url: str) -> List[str]:
@@ -715,6 +576,7 @@ async def extract_colors(image_url: str) -> List[str]:
     try:
         async with httpx.AsyncClient() as client:
             response = await client.get(image_url, timeout=10.0)
+            response.raise_for_status()
             img = Image.open(io.BytesIO(response.content))
             
             # Resize for faster processing
@@ -738,15 +600,13 @@ async def extract_colors(image_url: str) -> List[str]:
             sorted_colors = sorted(color_groups.items(), key=lambda x: x[1], reverse=True)
             top_colors = [rgb_to_hex(color[0]) for color in sorted_colors[:3]]
             
-            # Ensure we have at least 3 colors
-            while len(top_colors) < 3:
-                top_colors.append("#808080")
-            
+            # Only colors that are really in the image (fewer than 3 is fine)
             return top_colors[:3]
     except Exception as e:
         log_error("Color extraction error", e)
     
-    return ["#000000", "#FFFFFF", "#808080"]
+    # Could not read the colors: say "none" instead of inventing black/white/grey
+    return []
 
 
 def rgb_to_hex(rgb: tuple) -> str:

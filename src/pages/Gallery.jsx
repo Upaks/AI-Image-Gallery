@@ -11,6 +11,7 @@ import { Toast, useWorkspaceChrome } from '../components/workspace/ui'
 import { useTheme } from '../contexts/ThemeContext'
 import { authHeaders } from '../lib/api'
 import { signImages, storagePath } from '../lib/storage'
+import { searchImageIds } from '../lib/search'
 import { deleteImage, retryAnalysis } from '../lib/imageActions'
 import { logError } from '../utils/logger'
 
@@ -196,36 +197,11 @@ export default function Gallery({ user }) {
         .order('uploaded_at', { ascending: false })
         .range((page - 1) * limit - shift, page * limit - 1 - shift)
 
-      // Apply search filter
+      // Apply search filter (matching happens in the database)
       if (searchQuery) {
-        const searchLower = searchQuery.toLowerCase()
-        const { data: metadata } = await supabase
-          .from('image_metadata')
-          .select('image_id, tags, description')
-          .eq('user_id', user.id)
-
-        if (metadata) {
-          // Filter metadata that matches search query
-          const matchingMetadata = metadata.filter(meta => {
-            // Check if search query is in tags array
-            const tagMatch = meta.tags && meta.tags.some(tag => 
-              tag.toLowerCase().includes(searchLower)
-            )
-            // Check if search query is in description
-            const descMatch = meta.description && 
-              meta.description.toLowerCase().includes(searchLower)
-            return tagMatch || descMatch
-          })
-
-          if (matchingMetadata.length > 0) {
-            const imageIds = matchingMetadata.map(m => m.image_id)
-            query = query.in('id', imageIds)
-          } else {
-            setImages([])
-            setHasMore(false)
-            setLoading(false)
-            return
-          }
+        const imageIds = await searchImageIds(user.id, searchQuery)
+        if (imageIds.length > 0) {
+          query = query.in('id', imageIds)
         } else {
           setImages([])
           setHasMore(false)
@@ -409,31 +385,14 @@ export default function Gallery({ user }) {
         .eq('user_id', user.id)
         .order('uploaded_at', { ascending: false })
 
-      // Apply search filter if active
+      // Apply search filter if active (matching happens in the database)
       if (searchQuery) {
-        const searchLower = searchQuery.toLowerCase()
-        const { data: metadata } = await supabase
-          .from('image_metadata')
-          .select('image_id, tags, description')
-          .eq('user_id', user.id)
-
-        if (metadata && metadata.length > 0) {
-          const matchingMetadata = metadata.filter(meta => {
-            const tagMatch = meta.tags && meta.tags.some(tag => 
-              tag.toLowerCase().includes(searchLower)
-            )
-            const descMatch = meta.description && 
-              meta.description.toLowerCase().includes(searchLower)
-            return tagMatch || descMatch
-          })
-
-          if (matchingMetadata.length > 0) {
-            const imageIds = matchingMetadata.map(m => m.image_id)
-            query = query.in('id', imageIds)
-          } else {
-            // No matches - export empty result
-            query = query.eq('id', -1) // Force no results
-          }
+        const imageIds = await searchImageIds(user.id, searchQuery)
+        if (imageIds.length > 0) {
+          query = query.in('id', imageIds)
+        } else {
+          // No matches - export empty result
+          query = query.eq('id', -1) // Force no results
         }
       }
 

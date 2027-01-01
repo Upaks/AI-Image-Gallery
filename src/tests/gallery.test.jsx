@@ -10,8 +10,8 @@ vi.setConfig({ testTimeout: 30000 })
 /* ------------------------------------------------------------------ mocks */
 
 const db = { images: [], count: 0 }
-const calls = { countQueries: [], storageUploads: [], inserts: [], deletes: [], removed: [] }
-const flags = { denyImageDelete: false, failStorageRemove: false, failMetaDelete: false }
+const calls = { countQueries: [], storageUploads: [], inserts: [], deletes: [], removed: [], rpc: [], textDownloads: 0 }
+const flags = { denyImageDelete: false, failStorageRemove: false, failMetaDelete: false, rpcMissing: false }
 
 const exec = (s) => {
   if (s.table === 'images') {
@@ -43,6 +43,7 @@ const exec = (s) => {
     return flags.failMetaDelete ? { data: null, error: { message: 'metadata delete refused' } } : { data: null, error: null }
   }
   if (s.op === 'insert' || s.op === 'update') return { data: s.payload, error: null }
+  if (String(s.cols).includes('tags')) calls.textDownloads += 1 // the old way: download tags and descriptions
   let rows = db.images.flatMap((i) => i.image_metadata || [])
   s.filters.forEach(([kind, key, val]) => {
     if (kind === 'eq' && key === 'image_id') rows = rows.filter((r) => r.image_id === val)
@@ -55,7 +56,7 @@ const exec = (s) => {
 const builder = (table) => {
   const s = { table, filters: [], op: 'select', head: false, single: false, countOpts: null, payload: null }
   const b = {
-    select: (_c, opts) => { s.head = !!opts?.head; s.countOpts = opts || null; return b },
+    select: (_c, opts) => { s.cols = _c; s.head = !!opts?.head; s.countOpts = opts || null; return b },
     eq: (k, v) => { s.filters.push(['eq', k, v]); return b },
     in: (k, v) => { s.filters.push(['in', k, v]); return b },
     contains: (k, v) => { s.filters.push(['contains', k, v]); return b },
@@ -73,6 +74,16 @@ const builder = (table) => {
 vi.mock('../lib/supabase', () => ({
   supabase: {
     from: (t) => builder(t),
+    // Mirrors the SQL function: case-insensitive substring over tags and description
+    rpc: async (name, args) => {
+      calls.rpc.push([name, args])
+      if (flags.rpcMissing) return { data: null, error: { message: 'Could not find the function public.search_image_ids' } }
+      const needle = (args.search_text || '').toLowerCase()
+      const ids = db.images.flatMap((i) => i.image_metadata || [])
+        .filter((m) => needle && ((m.description || '').toLowerCase().includes(needle) || (m.tags || []).some((t) => t.toLowerCase().includes(needle))))
+        .map((m) => m.image_id)
+      return { data: ids, error: null }
+    },
     storage: {
       from: () => ({
         upload: async (path, file) => {
@@ -140,7 +151,9 @@ beforeEach(() => {
   calls.inserts.length = 0
   calls.deletes.length = 0
   calls.removed.length = 0
-  Object.assign(flags, { denyImageDelete: false, failStorageRemove: false, failMetaDelete: false })
+  calls.rpc.length = 0
+  calls.textDownloads = 0
+  Object.assign(flags, { denyImageDelete: false, failStorageRemove: false, failMetaDelete: false, rpcMissing: false })
   apiPost.mockReset().mockResolvedValue({ data: { status: 'processing' } })
   apiGet.mockReset()
   localStorage.setItem('theme', 'dark')
@@ -533,5 +546,69 @@ describe('Gallery: retry analysis', () => {
     apiPost.mockImplementation(backendAccepts(5))
     fireEvent.click(within(dialog).getByRole('button', { name: /retry analysis/i }))
     expect(await within(dialog).findByText('AI is analyzing this image...')).toBeInTheDocument()
+  })
+})
+
+describe('Gallery: server-side search', () => {
+  const search = (text) => {
+    fireEvent.change(screen.getByLabelText(/search by tags or description/i), { target: { value: text } })
+    fireEvent.submit(screen.getByRole('search'))
+  }
+
+  it('asks the database to search and does not download every tag and description', async () => {
+    renderGallery()
+    await tile('sunset.jpg')
+    search('PINE')
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Open sunset.jpg' })).toBeNull())
+    expect(screen.getByRole('button', { name: 'Open forest.jpg' })).toBeInTheDocument()
+    expect(calls.rpc).toEqual([['search_image_ids', { search_text: 'PINE' }]])
+    expect(calls.textDownloads).toBe(0)
+  })
+
+  it('matches part of a word, in tags or in the description', async () => {
+    renderGallery()
+    await tile('sunset.jpg')
+    search('sea') // a tag of sunset.jpg, and inside its description
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Open forest.jpg' })).toBeNull())
+    expect(screen.getByRole('button', { name: 'Open sunset.jpg' })).toBeInTheDocument()
+    search('tre') // part of the tag "trees"
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Open sunset.jpg' })).toBeNull())
+    expect(screen.getByRole('button', { name: 'Open forest.jpg' })).toBeInTheDocument()
+  })
+
+  it('shows the empty state when nothing matches', async () => {
+    renderGallery()
+    await tile('sunset.jpg')
+    search('zzzz')
+    expect(await screen.findByText('Nothing matches.')).toBeInTheDocument()
+  })
+
+  it('falls back to searching in the browser when the database function is not installed', async () => {
+    flags.rpcMissing = true
+    renderGallery()
+    await tile('sunset.jpg')
+    search('pine')
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Open sunset.jpg' })).toBeNull())
+    expect(screen.getByRole('button', { name: 'Open forest.jpg' })).toBeInTheDocument()
+    expect(calls.rpc.length).toBe(1)
+    expect(calls.textDownloads).toBe(1)
+  })
+
+  it('exports only the matching images when a search is active', async () => {
+    let exported = null
+    const realBlob = globalThis.Blob
+    vi.stubGlobal('Blob', class extends realBlob { constructor(parts, o) { super(parts, o); if (o?.type === 'application/json') exported = JSON.parse(parts[0]) } })
+    window.URL.createObjectURL = vi.fn(() => 'blob:x')
+    window.URL.revokeObjectURL = vi.fn()
+    HTMLAnchorElement.prototype.click = vi.fn()
+
+    renderGallery()
+    await tile('sunset.jpg')
+    search('pine')
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Open sunset.jpg' })).toBeNull())
+    fireEvent.click(screen.getByRole('button', { name: /export/i }))
+    await waitFor(() => expect(exported).not.toBeNull())
+    expect(exported.images.map((i) => i.filename)).toEqual(['forest.jpg'])
+    expect(calls.rpc.length).toBe(2) // one for the grid, one for the export
   })
 })
