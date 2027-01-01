@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from 'react'
 import { supabase } from '../lib/supabase'
 import { X, Search, Download, Edit2, Plus, Save, ChevronLeft, ChevronRight } from 'lucide-react'
 import api from '../lib/api'
+import { signImages } from '../lib/storage'
 import { logDebug, logError } from '../utils/logger'
 import { WkLabel } from './workspace/ui'
 import { analysisState, STATE_HINT } from './workspace/status'
@@ -104,7 +105,7 @@ export default function ImageModal({
       const response = await api.get(`/api/similar/${image.id}`, {
         params: { user_id: user.id, limit: 5 }
       })
-      setSimilarImages(response.data.data || [])
+      setSimilarImages(await signImages(response.data.data || []))
       if (onFindSimilar) {
         onFindSimilar(image.id)
       }

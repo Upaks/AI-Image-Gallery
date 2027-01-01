@@ -6,6 +6,8 @@ import SignIn from './pages/SignIn'
 import SignUp from './pages/SignUp'
 import Gallery from './pages/Gallery'
 import Landing from './pages/Landing'
+import ForgotPassword from './pages/ForgotPassword'
+import ResetPassword from './pages/ResetPassword'
 import './App.css'
 import './components/workspace/workspace.css'
 
@@ -70,6 +72,12 @@ function App() {
             path="/signup"
             element={user ? <Navigate to="/" replace /> : <SignUp />}
           />
+          <Route
+            path="/forgot-password"
+            element={user ? <Navigate to="/" replace /> : <ForgotPassword />}
+          />
+          {/* The emailed link signs the user in (recovery session), so this route must not redirect them away */}
+          <Route path="/reset-password" element={<ResetPassword />} />
           <Route
             path="/"
             element={user ? <Gallery user={user} /> : <Landing />}

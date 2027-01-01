@@ -1,11 +1,14 @@
-from fastapi import FastAPI, UploadFile, File, HTTPException, Depends, Request
+from fastapi import FastAPI, UploadFile, File, HTTPException, Depends, Request, Header
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.exceptions import RequestValidationError
 from supabase import create_client, Client
 from dotenv import load_dotenv
 import os
+import re
+import time
 import asyncio
+import urllib.parse
 from typing import List, Optional
 from pydantic import BaseModel
 import httpx
@@ -60,6 +63,127 @@ try:
 except Exception as e:
     log_error("Failed to initialize Supabase client", e)
     raise
+
+# ---------------------------------------------------------------------------
+# Authentication
+#
+# The browser sends the signed-in user's Supabase access token as
+#   Authorization: Bearer <token>
+# We verify it with Supabase and act for the user id that is IN the token, instead
+# of trusting a user_id supplied by the caller (the service-role key bypasses row
+# level security, so the backend must enforce ownership itself).
+#
+# AUTH_ENFORCE=false (default, for rollout): requests without a token still work as
+#   before; a verified token that disagrees with the user_id is logged.
+# AUTH_ENFORCE=true: a valid token is required, user_id must match it, and the image
+#   must belong to that user. Turn this on once the updated frontend is live.
+# ---------------------------------------------------------------------------
+AUTH_ENFORCE = os.getenv("AUTH_ENFORCE", "false").strip().lower() in ("1", "true", "yes")
+if AUTH_ENFORCE:
+    log_info("Authentication enforcement is ON")
+else:
+    log_warn("Authentication enforcement is OFF - set AUTH_ENFORCE=true once the frontend sends access tokens")
+
+_TOKEN_TTL_SECONDS = 60
+_TOKEN_CACHE_MAX = 512
+_token_cache: dict = {}  # token -> (user_id, expires_at)
+
+
+async def _verify_token(token: str) -> Optional[str]:
+    """Return the user id for a valid Supabase access token, else None."""
+    now = time.time()
+    hit = _token_cache.get(token)
+    if hit and hit[1] > now:
+        return hit[0]
+    try:
+        response = await asyncio.to_thread(supabase.auth.get_user, token)
+        user_id = getattr(getattr(response, "user", None), "id", None)
+    except Exception as e:
+        log_debug("Token verification failed", error_type=type(e).__name__)
+        return None
+    if not user_id:
+        return None
+    if len(_token_cache) >= _TOKEN_CACHE_MAX:
+        _token_cache.clear()
+    _token_cache[token] = (str(user_id), now + _TOKEN_TTL_SECONDS)
+    return str(user_id)
+
+
+async def get_authenticated_user_id(authorization: Optional[str] = Header(default=None)) -> Optional[str]:
+    """FastAPI dependency: the verified user id from the bearer token (None when not enforcing and absent)."""
+    token = None
+    if authorization:
+        scheme, _, value = authorization.partition(" ")
+        if scheme.lower() == "bearer" and value.strip():
+            token = value.strip()
+    if token is None:
+        if AUTH_ENFORCE:
+            raise HTTPException(status_code=401, detail="Authentication required")
+        return None
+    user_id = await _verify_token(token)
+    if user_id is None and AUTH_ENFORCE:
+        raise HTTPException(status_code=401, detail="Invalid or expired session")
+    return user_id
+
+
+def resolve_user_id(claimed: Optional[str], authed: Optional[str]) -> Optional[str]:
+    """Decide which user to act for, given the user_id the caller claimed and the verified one."""
+    if authed:
+        if claimed and claimed != authed:
+            log_warn("user_id does not match the authenticated user")
+            if AUTH_ENFORCE:
+                raise HTTPException(status_code=403, detail="user_id does not match the signed-in user")
+            return claimed  # legacy behaviour while rolling out
+        return authed
+    return claimed
+
+
+def assert_image_owned(image_id: int, user_id: str) -> None:
+    """Raise 404 unless the image exists and belongs to user_id."""
+    result = supabase.table("images").select("id").eq("id", image_id).eq("user_id", user_id).limit(1).execute()
+    if not result.data:
+        raise HTTPException(status_code=404, detail="Image not found")
+
+
+STORAGE_BUCKET = "images"
+_STORAGE_URL_RE = re.compile(r"/storage/v1/object/(?:public|sign|authenticated)/images/([^?#]+)")
+
+
+def storage_path_from_url(value: Optional[str]) -> Optional[str]:
+    """The storage path inside a saved public/signed Supabase storage URL, or None."""
+    match = _STORAGE_URL_RE.search(value or "")
+    return urllib.parse.unquote(match.group(1)) if match else None
+
+
+async def signed_url_for_image(image_id: int, user_id: str) -> Optional[str]:
+    """Short-lived signed URL for an image file, built from the database row.
+
+    The bucket can be private, so the AI job cannot fetch the saved public URL. The path is
+    taken from the images table (not from what the caller sent) and must sit in the owner's
+    folder. Returns None if anything is off, and the caller falls back to the URL it was given.
+    """
+    try:
+        rows = supabase.table("images").select("original_path,user_id").eq("id", image_id).limit(1).execute()
+        if not rows.data:
+            return None
+        record = rows.data[0]
+        path = storage_path_from_url(record.get("original_path"))
+        if record.get("user_id") != user_id or not path or path.split("/")[0] != user_id:
+            return None
+        result = await asyncio.to_thread(supabase.storage.from_(STORAGE_BUCKET).create_signed_url, path, 600)
+        url = result.get("signedURL") or result.get("signedUrl")
+        if not url:
+            return None
+        if url.startswith("http"):
+            return url
+        if not url.startswith("/"):
+            url = "/" + url
+        base = supabase_url.rstrip("/")
+        return f"{base}{url}" if url.startswith("/storage/v1") else f"{base}/storage/v1{url}"
+    except Exception as e:
+        log_warn("Could not create a signed URL, falling back to the supplied image_url", error_type=type(e).__name__)
+        return None
+
 
 # AI Service Configuration
 AI_SERVICE = os.getenv("AI_SERVICE", "huggingface")  # huggingface, openai, or google
@@ -661,8 +785,26 @@ async def health_check():
 
 
 @app.post("/api/process-image")
-async def process_image(request: ImageProcessRequest):
+async def process_image(
+    request: ImageProcessRequest,
+    authed_user_id: Optional[str] = Depends(get_authenticated_user_id),
+):
     """Process image with AI in background - always returns 200 since image is already uploaded"""
+    # Authorisation happens before the catch-all below so rejections are real 4xx responses
+    user_id = resolve_user_id(request.user_id, authed_user_id)
+    if AUTH_ENFORCE:
+        assert_image_owned(request.image_id, user_id)
+        allowed_prefix = f"{supabase_url.rstrip('/')}/storage/v1/"
+        if not (request.image_url or "").startswith(allowed_prefix):
+            raise HTTPException(status_code=400, detail="image_url must point to this project's storage")
+    request.user_id = user_id
+
+    # Prefer a signed URL built from the database row: it works whether the bucket is public
+    # or private, and it does not depend on the URL the browser sent.
+    signed_url = await signed_url_for_image(request.image_id, user_id)
+    if signed_url:
+        request.image_url = signed_url
+
     try:
         log_info("Processing image request", image_id=request.image_id, user_id=request.user_id)
         
@@ -769,9 +911,11 @@ async def search_images(
     color: Optional[str] = None,
     user_id: str = None,
     page: int = 1,
-    limit: int = 20
+    limit: int = 20,
+    authed_user_id: Optional[str] = Depends(get_authenticated_user_id),
 ):
     """Search images by text query or color"""
+    user_id = resolve_user_id(user_id, authed_user_id)
     if not user_id:
         raise HTTPException(status_code=400, detail="user_id required")
     
@@ -781,7 +925,7 @@ async def search_images(
         
         if query:
             # Search in tags and description
-            metadata_query = supabase.table("image_metadata").select("image_id").or_(
+            metadata_query = supabase.table("image_metadata").select("image_id").eq("user_id", user_id).or_(
                 f"tags.cs.{{{query}}},description.ilike.%{query}%"
             )
             metadata_result = metadata_query.execute()
@@ -793,7 +937,7 @@ async def search_images(
         
         if color:
             # Filter by color
-            metadata_query = supabase.table("image_metadata").select("image_id").contains("colors", [color])
+            metadata_query = supabase.table("image_metadata").select("image_id").eq("user_id", user_id).contains("colors", [color])
             metadata_result = metadata_query.execute()
             image_ids = [row["image_id"] for row in metadata_result.data]
             if image_ids:
@@ -816,11 +960,22 @@ async def search_images(
 
 
 @app.get("/api/similar/{image_id}")
-async def find_similar_images(image_id: int, user_id: str, limit: int = 10):
+async def find_similar_images(
+    image_id: int,
+    user_id: Optional[str] = None,
+    limit: int = 10,
+    authed_user_id: Optional[str] = Depends(get_authenticated_user_id),
+):
     """Find similar images using cosine similarity on tags and colors"""
+    user_id = resolve_user_id(user_id, authed_user_id)
+    if not user_id:
+        raise HTTPException(status_code=400, detail="user_id required")
+    limit = max(1, min(limit, 50))
+    if AUTH_ENFORCE:
+        assert_image_owned(image_id, user_id)
     try:
-        # Get current image metadata
-        current_meta = supabase.table("image_metadata").select("*").eq("image_id", image_id).single().execute()
+        # Get current image metadata (only if it belongs to this user)
+        current_meta = supabase.table("image_metadata").select("*").eq("image_id", image_id).eq("user_id", user_id).single().execute()
         
         if not current_meta.data:
             return {"data": []}
@@ -834,6 +989,12 @@ async def find_similar_images(image_id: int, user_id: str, limit: int = 10):
         # Calculate similarity scores
         similar_images = []
         for meta in all_meta.data:
+            # Only ever return images the caller owns. The service-role key bypasses row level
+            # security when joining images(*), so a metadata row that points at someone else's
+            # image_id must not pull that image into the results.
+            joined_image = meta.get("images")
+            if not joined_image or joined_image.get("user_id") != user_id:
+                continue
             other_tags = set(meta.get("tags", []))
             other_colors = set(meta.get("colors", []))
             

@@ -9,6 +9,8 @@ import DropOverlay from '../components/workspace/DropOverlay'
 import { EmptyLibrary, NoResults } from '../components/workspace/EmptyState'
 import { Toast, useWorkspaceChrome } from '../components/workspace/ui'
 import { useTheme } from '../contexts/ThemeContext'
+import { authHeaders } from '../lib/api'
+import { signImages, storagePath } from '../lib/storage'
 import { logError } from '../utils/logger'
 
 export default function Gallery({ user }) {
@@ -41,6 +43,23 @@ export default function Gallery({ user }) {
   useEffect(() => {
     loadImages()
   }, [user, searchQuery, colorFilter, page])
+
+  // Signed links last an hour; re-sign what is on screen well before they expire
+  useEffect(() => {
+    const timer = setInterval(async () => {
+      try {
+        const fresh = await signImages(imagesRef.current, { force: true })
+        const byId = new Map(fresh.map(img => [img.id, img]))
+        setImages(prev => prev.map(img => {
+          const f = byId.get(img.id)
+          return f ? { ...img, thumbnail_path: f.thumbnail_path, original_path: f.original_path } : img
+        }))
+      } catch (error) {
+        logError('Error refreshing image links', error)
+      }
+    }, 45 * 60 * 1000)
+    return () => clearInterval(timer)
+  }, [])
 
   // Total number of images in the archive. A head-only count: no rows are transferred,
   // and it is independent of search, filters and pagination.
@@ -234,13 +253,16 @@ export default function Gallery({ user }) {
 
       if (error) throw error
 
+      // Images are shown through short-lived signed links (the bucket can be private)
+      const signedData = await signImages(data || [])
+
       if (page === 1) {
-        const imagesData = data || []
+        const imagesData = signedData || []
         setImages(imagesData)
         imagesRef.current = imagesData // Update ref immediately
       } else {
         setImages(prev => {
-          const updated = [...prev, ...(data || [])]
+          const updated = [...prev, ...(signedData || [])]
           imagesRef.current = updated // Update ref immediately
           return updated
         })
@@ -280,12 +302,14 @@ export default function Gallery({ user }) {
   const handleFindSimilar = async (imageId) => {
     try {
       const apiUrl = import.meta.env.VITE_API_BASE_URL || ''
-      const response = await fetch(`${apiUrl}/api/similar/${imageId}?user_id=${user.id}`)
+      const response = await fetch(`${apiUrl}/api/similar/${imageId}?user_id=${user.id}`, {
+        headers: await authHeaders(),
+      })
       const { data } = await response.json()
       
       if (data && data.length > 0) {
         const source = imagesRef.current.find(img => img.id === imageId)
-        setImages(data)
+        setImages(await signImages(data))
         setPage(1)
         setHasMore(false)
         setSimilarTo(source?.filename || `#${imageId}`)
@@ -393,8 +417,9 @@ export default function Gallery({ user }) {
         images: imagesToExport.map(img => ({
           id: img.id,
           filename: img.filename,
-          original_path: img.original_path,
-          thumbnail_path: img.thumbnail_path,
+          // Storage paths (stable). Links are short-lived or private, so they are not exported.
+          original_path: storagePath(img.original_path) ?? img.original_path,
+          thumbnail_path: storagePath(img.thumbnail_path) ?? img.thumbnail_path,
           uploaded_at: img.uploaded_at,
           metadata: img.image_metadata?.[0] ? {
             description: img.image_metadata[0].description,

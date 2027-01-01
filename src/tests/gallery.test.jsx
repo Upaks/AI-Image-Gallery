@@ -68,6 +68,10 @@ vi.mock('../lib/supabase', () => ({
           return { data: {}, error: null }
         },
         getPublicUrl: (p) => ({ data: { publicUrl: `https://cdn.test/${p}` } }),
+        createSignedUrls: async (paths) => ({
+          data: paths.map((p) => ({ path: p, signedUrl: `https://signed.test/${p}?t=1`, error: null })),
+          error: null,
+        }),
       }),
     },
     auth: { signOut: vi.fn() },
@@ -76,7 +80,10 @@ vi.mock('../lib/supabase', () => ({
 
 const apiPost = vi.fn()
 const apiGet = vi.fn()
-vi.mock('../lib/api', () => ({ default: { post: (...a) => apiPost(...a), get: (...a) => apiGet(...a) } }))
+vi.mock('../lib/api', () => ({
+  default: { post: (...a) => apiPost(...a), get: (...a) => apiGet(...a) },
+  authHeaders: async () => ({ Authorization: 'Bearer test-token' }),
+}))
 
 import Gallery from '../pages/Gallery'
 import { ThemeProvider } from '../contexts/ThemeContext'
@@ -317,6 +324,23 @@ describe('Gallery: image viewer', () => {
   })
 })
 
+describe('Gallery: private storage', () => {
+  it('shows images through signed links built from the saved storage URLs', async () => {
+    const base = 'https://proj.supabase.co/storage/v1/object/public/images'
+    db.images = [{
+      ...img(7, 'private.jpg', meta(7, { tags: ['x'], description: 'd' })),
+      original_path: `${base}/u1/7.jpg`,
+      thumbnail_path: `${base}/u1/thumbnails/7.jpg`,
+    }]
+    renderGallery()
+    const tileEl = await tile('private.jpg')
+    await waitFor(() => expect(tileEl.querySelector('img').getAttribute('src')).toBe('https://signed.test/u1/thumbnails/7.jpg?t=1'))
+    fireEvent.click(tileEl)
+    const dialog = await screen.findByRole('dialog', { name: /private\.jpg/ })
+    await waitFor(() => expect(within(dialog).getAllByRole('img')[0].getAttribute('src')).toBe('https://signed.test/u1/7.jpg?t=1'))
+  })
+})
+
 describe('Gallery: export', () => {
   it('still exports all matching images as JSON', async () => {
     let blob
@@ -331,6 +355,8 @@ describe('Gallery: export', () => {
     const data = JSON.parse(text)
     expect(data.totalImages).toBe(5)
     expect(data.images[0]).toMatchObject({ filename: 'sunset.jpg', metadata: { tags: ['sunset', 'sea', 'red'] } })
+    // stable storage paths are exported, never links that expire or stop working when private
+    db.images.forEach((row) => expect(JSON.stringify(data)).not.toContain('token='))
     click.mockRestore()
   })
 })

@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate, Link } from 'react-router-dom'
 import { supabase } from '../lib/supabase'
 import { AuthShell, Heading, TextField, PasswordField, Alert, SubmitButton, SwitchLine } from './auth/AuthKit'
 import { SignInArt } from './auth/AuthArt'
@@ -63,6 +63,16 @@ export default function SignIn() {
           placeholder="••••••••"
           showPassword={showPassword}
           onToggle={() => setShowPassword(!showPassword)}
+          hint={
+            <p className="mt-2 text-right">
+              <Link
+                to="/forgot-password"
+                className="font-mono text-[11px] uppercase tracking-[0.14em] text-lp-dim underline decoration-lp-line decoration-2 underline-offset-4 transition hover:text-signal hover:decoration-signal"
+              >
+                Forgot password?
+              </Link>
+            </p>
+          }
         />
 
         <SubmitButton loading={loading} loadingText="Signing in...">
