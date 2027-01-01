@@ -186,7 +186,22 @@ async def signed_url_for_image(image_id: int, user_id: str) -> Optional[str]:
 
 
 # AI Service Configuration
-AI_SERVICE = os.getenv("AI_SERVICE", "huggingface")  # huggingface, openai, or google
+SUPPORTED_AI_SERVICES = ("huggingface", "openai", "google", "mock")
+
+
+def validate_ai_service(value: str) -> str:
+    """Return the normalised service name, or raise. A typo must stop the server at startup;
+    it must never quietly switch to made-up captions."""
+    name = (value or "").strip().lower()
+    if name not in SUPPORTED_AI_SERVICES:
+        raise RuntimeError(
+            f"Invalid AI_SERVICE {value!r}. Use one of: {', '.join(SUPPORTED_AI_SERVICES)} "
+            "(or leave it unset for huggingface)."
+        )
+    return name
+
+
+AI_SERVICE = validate_ai_service(os.getenv("AI_SERVICE", "huggingface"))  # huggingface, openai, google (mock: development only)
 AI_API_KEY = os.getenv("AI_API_KEY")  # For external services (OpenAI, Google)
 
 # Log service configuration (NEVER expose API keys)
@@ -225,10 +240,11 @@ async def process_image_with_ai(image_url: str) -> dict:
             if not AI_API_KEY:
                 raise ValueError("AI_SERVICE=google but AI_API_KEY not set in backend/.env")
             result = await process_with_google(image_url)
-        else:
-            # Fallback to mock data for development
-            log_warn("Unknown AI_SERVICE, using mock", service=AI_SERVICE)
+        elif AI_SERVICE == "mock":
+            # Development only: made-up captions, chosen explicitly
             result = await process_with_mock(image_url)
+        else:
+            raise ValueError(f"Unsupported AI_SERVICE: {AI_SERVICE}")
         
         # Only a real analysis is accepted, and only a real analysis is cached
         validate_ai_result(result)

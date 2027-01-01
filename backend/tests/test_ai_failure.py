@@ -172,3 +172,34 @@ def test_short_captions_still_give_real_tags():
     tags = main.extract_tags_from_text("a man on a bed")
     assert tags == ["man", "bed"]
     assert not any(w in " ".join(tags) for w in PLACEHOLDER_WORDS)
+
+
+def test_a_mistyped_ai_service_is_an_error_not_a_silent_switch_to_mock():
+    for bad in ("hugingface", "openai2", "", "   ", "none"):
+        with pytest.raises(RuntimeError, match="Invalid AI_SERVICE"):
+            main.validate_ai_service(bad)
+
+
+def test_supported_ai_services_are_accepted_even_with_stray_spaces_or_capitals():
+    assert main.validate_ai_service("huggingface") == "huggingface"
+    assert main.validate_ai_service(" HuggingFace ") == "huggingface"
+    assert main.validate_ai_service("mock") == "mock"
+
+
+def test_the_server_refuses_to_start_with_a_mistyped_ai_service():
+    import subprocess
+
+    env = {**os.environ, "AI_SERVICE": "hugingface"}
+    result = subprocess.run(
+        [sys.executable, "-c", "import main"],
+        cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        env=env, capture_output=True, text=True, timeout=120,
+    )
+    assert result.returncode != 0
+    assert "Invalid AI_SERVICE 'hugingface'" in result.stderr
+
+
+def test_an_unsupported_service_never_falls_back_to_mock_captions(monkeypatch):
+    monkeypatch.setattr(main, "AI_SERVICE", "typo")
+    with pytest.raises(ValueError, match="Unsupported AI_SERVICE"):
+        run(main.process_image_with_ai("https://x/y.jpg"))

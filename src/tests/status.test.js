@@ -1,4 +1,7 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
+
+// These tests never talk to Supabase; faking it keeps them independent of the .env file.
+vi.mock('../lib/supabase', () => ({ supabase: {} }))
 import { canRetryAnalysis, STALE_PROCESSING_MS } from '../components/workspace/status'
 import { filesOfImage } from '../lib/imageActions'
 
